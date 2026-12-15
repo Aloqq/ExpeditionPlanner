@@ -14,6 +14,11 @@
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
 #include "../../../POEFixer/plugin_sdk/PluginUi.h"
 
+#include <d3d11.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#include "../../../POEFixer/imgui/stb_image.h"
+
 #include "ExpeditionRouter.h"
 #include "NinjaPricerClient.h"
 #include "PlannerSettings.h"
@@ -48,6 +53,7 @@ public:
 
     void OnDisable() override {
         m_walkable.Reset();
+        ReleaseCurrencyTextures();
         m_rsWindowAddr = 0;
         m_rsListAddr   = 0;
         if (m_sleepingScanActive) {
@@ -338,6 +344,96 @@ private:
     bool     m_showDiagEntities   = false;
 
     // In-game "Runeshape Combinations" UI panel overlay cache
+    struct CurrencyTex {
+        ID3D11ShaderResourceView* srv   = nullptr;
+        ImTextureID               id    = 0;
+        int                       w     = 0;
+        int                       h     = 0;
+        bool                      valid = false;
+    };
+    CurrencyTex m_currencyTex[3]{};      // 0 = Divine, 1 = Chaos, 2 = Exalted
+    bool        m_currencyTexTried[3]{};
+
+    void LoadCurrencyTexture(int idx) {
+        if (!ctx() || !ctx()->D3DDevice) return;
+        auto* device = static_cast<ID3D11Device*>(ctx()->D3DDevice);
+
+        static const wchar_t* kFiles[3]    = { L"Divine Orb.png", L"Chaos Orb.png", L"Exalted Orb.png" };
+        static const wchar_t* kOldFiles[3] = { L"divine.png",     L"chaos.png",     L"exalted.png" };
+
+        wchar_t exePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+        const std::filesystem::path folder = std::filesystem::path(exePath).parent_path()
+            / L"Resources" / L"currency" / L"poe2";
+
+        std::ifstream f(folder / kFiles[idx], std::ios::binary);
+        if (!f.is_open()) f.open(folder / kOldFiles[idx], std::ios::binary);
+        if (!f.is_open()) return;
+
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = f.tellg();
+        if (sz <= 0 || sz > 8 * 1024 * 1024) return;
+        f.seekg(0, std::ios::beg);
+        std::vector<unsigned char> bytes(static_cast<size_t>(sz));
+        if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) return;
+
+        int w = 0, h = 0;
+        unsigned char* data = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
+        if (!data) return;
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width              = static_cast<UINT>(w);
+        desc.Height             = static_cast<UINT>(h);
+        desc.MipLevels          = 1;
+        desc.ArraySize          = 1;
+        desc.Format             = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count   = 1;
+        desc.Usage              = D3D11_USAGE_DEFAULT;
+        desc.BindFlags          = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem     = data;
+        init.SysMemPitch = static_cast<UINT>(w * 4);
+
+        ID3D11Texture2D* tex = nullptr;
+        HRESULT hr = device->CreateTexture2D(&desc, &init, &tex);
+        stbi_image_free(data);
+        if (FAILED(hr) || !tex) return;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format                    = desc.Format;
+        srvDesc.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels       = 1;
+
+        ID3D11ShaderResourceView* srv = nullptr;
+        hr = device->CreateShaderResourceView(tex, &srvDesc, &srv);
+        tex->Release();
+        if (FAILED(hr) || !srv) return;
+
+        m_currencyTex[idx].srv   = srv;
+        m_currencyTex[idx].id    = reinterpret_cast<ImTextureID>(srv);
+        m_currencyTex[idx].w     = w;
+        m_currencyTex[idx].h     = h;
+        m_currencyTex[idx].valid = true;
+    }
+
+    const CurrencyTex* GetCurrencyTex(int idx) {
+        if (idx < 0 || idx > 2) return nullptr;
+        if (!m_currencyTexTried[idx]) {
+            m_currencyTexTried[idx] = true;
+            LoadCurrencyTexture(idx);
+        }
+        return m_currencyTex[idx].valid ? &m_currencyTex[idx] : nullptr;
+    }
+
+    void ReleaseCurrencyTextures() {
+        for (int i = 0; i < 3; ++i) {
+            if (m_currencyTex[i].srv) m_currencyTex[i].srv->Release();
+            m_currencyTex[i] = CurrencyTex{};
+            m_currencyTexTried[i] = false;
+        }
+    }
+
     uintptr_t m_rsWindowAddr = 0;
     uintptr_t m_rsListAddr   = 0;
     uint64_t  m_rsAreaCounter = 0;
@@ -524,7 +620,11 @@ private:
         }
 
         const float lineH = ImGui::GetTextLineHeight();
-        const float pillH = lineH + 10.0f;
+        const float iconSz = lineH;
+        const float rowGap = 2.0f;
+        const CurrencyTex* texDiv = GetCurrencyTex(0);
+        const CurrencyTex* texCh  = GetCurrencyTex(1);
+        const CurrencyTex* texEx  = GetCurrencyTex(2);
 
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& r = rows[i];
@@ -546,69 +646,90 @@ private:
                     IM_COL32(80, 245, 125, 255), 2.0f);
             }
 
-            // Build colored segments: [BEST]  [div] / [ex] / [chaos]
-            struct Seg { std::string text; ImU32 col; };
-            std::vector<Seg> segs;
+            // Stack 3 lines vertically in column:
+            //   [div icon] 0.94
+            //   [chaos icon] 25
+            //   [ex icon] 142
+            struct LineItem {
+                const CurrencyTex* tex;
+                const char*        fallbackTag;
+                std::string        valStr;
+                ImU32              col;
+            };
+            std::vector<LineItem> lines;
 
             if (r.priced) {
-                char bDiv[24], bEx[24], bCh[24];
-                if (r.totalDiv >= 0.10f) std::snprintf(bDiv, sizeof(bDiv), "%.2f div", r.totalDiv);
-                else                     std::snprintf(bDiv, sizeof(bDiv), "%.3f div", r.totalDiv);
+                char bDiv[24], bCh[24], bEx[24];
+                if (r.totalDiv >= 0.10f) std::snprintf(bDiv, sizeof(bDiv), "%.2f", r.totalDiv);
+                else                     std::snprintf(bDiv, sizeof(bDiv), "%.3f", r.totalDiv);
 
-                if (r.totalEx >= 10.0f)       std::snprintf(bEx, sizeof(bEx), "%.0f ex", r.totalEx);
-                else if (r.totalEx >= 0.1f)   std::snprintf(bEx, sizeof(bEx), "%.1f ex", r.totalEx);
-                else                          std::snprintf(bEx, sizeof(bEx), "%.2f ex", r.totalEx);
+                if (r.totalChaos >= 10.0f) std::snprintf(bCh, sizeof(bCh), "%.0f", r.totalChaos);
+                else                       std::snprintf(bCh, sizeof(bCh), "%.1f", r.totalChaos);
 
-                if (r.totalChaos >= 10.0f)    std::snprintf(bCh, sizeof(bCh), "%.0f c", r.totalChaos);
-                else                          std::snprintf(bCh, sizeof(bCh), "%.1f c", r.totalChaos);
+                if (r.totalEx >= 10.0f)      std::snprintf(bEx, sizeof(bEx), "%.0f", r.totalEx);
+                else if (r.totalEx >= 0.1f)  std::snprintf(bEx, sizeof(bEx), "%.1f", r.totalEx);
+                else                         std::snprintf(bEx, sizeof(bEx), "%.2f", r.totalEx);
 
-                segs.push_back({ bDiv, IM_COL32(250, 205, 95, 255) });   // Divine gold
-                if (r.totalEx > 0.0f) {
-                    segs.push_back({ " / ", IM_COL32(130, 135, 150, 200) });
-                    segs.push_back({ bEx,   IM_COL32(145, 205, 255, 255) }); // Exalted sky blue
-                }
+                lines.push_back({ texDiv, "div", bDiv, IM_COL32(250, 205, 95, 255) });
                 if (r.totalChaos > 0.0f) {
-                    segs.push_back({ " / ", IM_COL32(130, 135, 150, 200) });
-                    segs.push_back({ bCh,   IM_COL32(225, 175, 125, 255) }); // Chaos amber
+                    lines.push_back({ texCh, "c", bCh, IM_COL32(230, 180, 130, 255) });
+                }
+                if (r.totalEx > 0.0f) {
+                    lines.push_back({ texEx, "ex", bEx, IM_COL32(150, 210, 255, 255) });
                 }
             } else {
-                segs.push_back({ "?", IM_COL32(150, 155, 165, 210) });
+                lines.push_back({ nullptr, "", "?", IM_COL32(150, 155, 165, 210) });
             }
 
-            const char* bestBadge = "BEST";
-            const ImVec2 badgeSz = isBest ? ImGui::CalcTextSize(bestBadge) : ImVec2(0.0f, 0.0f);
-            const float badgeW   = isBest ? (badgeSz.x + 12.0f) : 0.0f;
-            const float badgeGap = isBest ? 8.0f : 0.0f;
+            float maxLineW = 0.0f;
+            for (const auto& ln : lines) {
+                const float iconW = ln.tex ? (iconSz + 5.0f)
+                                           : (ln.fallbackTag[0] ? (ImGui::CalcTextSize(ln.fallbackTag).x + 6.0f) : 0.0f);
+                const float w = iconW + ImGui::CalcTextSize(ln.valStr.c_str()).x;
+                maxLineW = (std::max)(maxLineW, w);
+            }
 
-            float textW = 0.0f;
-            for (const auto& s : segs) textW += ImGui::CalcTextSize(s.text.c_str()).x;
-
-            const float padX  = 9.0f;
-            const float pillW = padX * 2.0f + badgeW + badgeGap + textW;
-            const float by    = r.y + (r.h - pillH) * 0.5f;
+            const float padX = 9.0f;
+            const float padY = 5.0f;
+            const float pillW = padX * 2.0f + maxLineW;
+            const float contentH = static_cast<float>(lines.size()) * lineH +
+                                   static_cast<float>(lines.size() - 1) * rowGap;
+            const float pillH = padY * 2.0f + contentH;
+            const float by = r.y + (r.h - pillH) * 0.5f;
             const ImVec2 bmin(colX, by);
             const ImVec2 bmax(colX + pillW, by + pillH);
 
             dl->AddRectFilled(bmin, bmax,
-                              isBest ? IM_COL32(16, 44, 24, 238) : IM_COL32(16, 18, 24, 222), 6.0f);
+                              isBest ? IM_COL32(16, 44, 24, 240) : IM_COL32(16, 18, 24, 226), 6.0f);
             dl->AddRect(bmin, bmax,
-                        isBest ? IM_COL32(80, 240, 120, 245) : IM_COL32(90, 96, 115, 165),
+                        isBest ? IM_COL32(80, 240, 120, 245) : IM_COL32(90, 96, 115, 175),
                         6.0f, 0, isBest ? 1.8f : 1.0f);
 
-            float curX = colX + padX;
-            const float textY = by + (pillH - lineH) * 0.5f;
-
-            if (isBest) {
-                const ImVec2 pmin(curX, by + 3.0f);
-                const ImVec2 pmax(curX + badgeW, by + pillH - 3.0f);
-                dl->AddRectFilled(pmin, pmax, IM_COL32(65, 210, 105, 235), 4.0f);
-                dl->AddText(ImVec2(curX + 6.0f, textY), IM_COL32(10, 24, 14, 255), bestBadge);
-                curX += badgeW + badgeGap;
+            float curY = by + padY;
+            for (const auto& ln : lines) {
+                float curX = colX + padX;
+                if (ln.tex) {
+                    const float aspect = (ln.tex->h > 0) ? (static_cast<float>(ln.tex->w) / static_cast<float>(ln.tex->h)) : 1.0f;
+                    const float iw = iconSz * aspect;
+                    dl->AddImage(ln.tex->id, ImVec2(curX, curY), ImVec2(curX + iw, curY + iconSz));
+                    curX += iw + 5.0f;
+                } else if (ln.fallbackTag[0]) {
+                    dl->AddText(ImVec2(curX, curY), ln.col, ln.fallbackTag);
+                    curX += ImGui::CalcTextSize(ln.fallbackTag).x + 6.0f;
+                }
+                dl->AddText(ImVec2(curX, curY), ln.col, ln.valStr.c_str());
+                curY += lineH + rowGap;
             }
 
-            for (const auto& s : segs) {
-                dl->AddText(ImVec2(curX, textY), s.col, s.text.c_str());
-                curX += ImGui::CalcTextSize(s.text.c_str()).x;
+            if (isBest) {
+                const char* bestBadge = "BEST";
+                const ImVec2 bsz = ImGui::CalcTextSize(bestBadge);
+                const float bw = bsz.x + 12.0f;
+                const float bh = lineH + 4.0f;
+                const ImVec2 pmin(bmax.x + 6.0f, r.y + (r.h - bh) * 0.5f);
+                const ImVec2 pmax(pmin.x + bw, pmin.y + bh);
+                dl->AddRectFilled(pmin, pmax, IM_COL32(65, 215, 105, 240), 4.0f);
+                dl->AddText(ImVec2(pmin.x + 6.0f, pmin.y + 2.0f), IM_COL32(10, 24, 14, 255), bestBadge);
             }
         }
     }
@@ -1247,6 +1368,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.2.1",
+    "1.2.2",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
