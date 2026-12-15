@@ -738,16 +738,24 @@ private:
         const float conv = ctx()->Terrain.GetWorldToGridConvertor();
         if (conv <= 0.0f) return;
 
+        auto groundZAt = [&](float gx, float gy, float fallbackZ) -> float {
+            const float hz = ctx()->Terrain.GetTerrainHeight(
+                static_cast<int>(std::lround(gx)),
+                static_cast<int>(std::lround(gy)));
+            return (hz != 0.0f) ? hz : fallbackZ;
+        };
+
         auto drawGroundCircle = [&](float gx, float gy, float gz, float radiusGrid, ImU32 fillCol, ImU32 strokeCol) {
             constexpr int kSegs = 28;
             ImVec2 pts[kSegs];
             int validCount = 0;
             for (int i = 0; i < kSegs; ++i) {
                 const float ang = (6.2831853f * static_cast<float>(i)) / static_cast<float>(kSegs);
-                const float wx = (gx + std::cos(ang) * radiusGrid) * conv;
-                const float wy = (gy + std::sin(ang) * radiusGrid) * conv;
+                const float cgx = gx + std::cos(ang) * radiusGrid;
+                const float cgy = gy + std::sin(ang) * radiusGrid;
+                const float cgz = groundZAt(cgx, cgy, gz);
                 ImVec2 sp;
-                if (ctx()->Render.WorldToScreen(wx, wy, gz, sp.x, sp.y)) {
+                if (ctx()->Render.WorldToScreen(cgx * conv, cgy * conv, cgz, sp.x, sp.y)) {
                     pts[validCount++] = sp;
                 }
             }
@@ -780,14 +788,16 @@ private:
                 }
             }
 
+            const float nodeZ = groundZAt(node.gridX, node.gridY, node.terrainZ);
+            const float fromZActual = groundZAt(fromX, fromY, fromZ);
             ImVec2 fromScreen, curScreen;
-            const bool okFrom = ctx()->Render.WorldToScreen(fromX * conv, fromY * conv, fromZ, fromScreen.x, fromScreen.y);
-            const bool okCur  = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ, curScreen.x, curScreen.y);
+            const bool okFrom = ctx()->Render.WorldToScreen(fromX * conv, fromY * conv, fromZActual, fromScreen.x, fromScreen.y);
+            const bool okCur  = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, nodeZ, curScreen.x, curScreen.y);
 
             // Draw exact blast radius for the single next placement + center ring
-            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+            drawGroundCircle(node.gridX, node.gridY, nodeZ,
                              plan.effective.blastR, IM_COL32(70, 235, 110, 22), IM_COL32(70, 235, 110, 200));
-            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+            drawGroundCircle(node.gridX, node.gridY, nodeZ,
                              7.0f, IM_COL32(70, 235, 110, 80), IM_COL32(255, 255, 255, 240));
 
             const auto sz = ctx()->Game.GetScreenSize();
@@ -807,10 +817,13 @@ private:
                             IM_COL32(255, 255, 255, 255), numBuf);
             } else {
                 // Target is off-screen: draw directional arrow around screen center toward next step
+                // (use isometric screen projection when WorldToScreen fails)
                 const float cx = sz.Width * 0.5f;
                 const float cy = sz.Height * 0.5f;
-                float dx = okCur ? (curScreen.x - cx) : (node.gridX - fromX);
-                float dy = okCur ? (curScreen.y - cy) : (node.gridY - fromY);
+                const float dGx = node.gridX - fromX;
+                const float dGy = node.gridY - fromY;
+                float dx = okCur ? (curScreen.x - cx) : (dGx - dGy);
+                float dy = okCur ? (curScreen.y - cy) : -(dGx + dGy);
                 const float len = std::hypot(dx, dy);
                 if (len > 1e-3f) {
                     dx /= len;
@@ -830,7 +843,8 @@ private:
         }
 
         ImVec2 prevScreen;
-        bool hasPrev = ctx()->Render.WorldToScreen(plan.startX * conv, plan.startY * conv, plan.startZ,
+        const float startZ = groundZAt(plan.startX, plan.startY, plan.startZ);
+        bool hasPrev = ctx()->Render.WorldToScreen(plan.startX * conv, plan.startY * conv, startZ,
                                                    prevScreen.x, prevScreen.y);
         if (hasPrev) {
             dl->AddCircleFilled(prevScreen, 6.0f, IM_COL32(255, 255, 255, 230));
@@ -838,11 +852,12 @@ private:
         }
 
         for (const auto& node : plan.route) {
+            const float nodeZ = groundZAt(node.gridX, node.gridY, node.terrainZ);
             ImVec2 curScreen;
-            const bool ok = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ,
+            const bool ok = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, nodeZ,
                                                         curScreen.x, curScreen.y);
 
-            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+            drawGroundCircle(node.gridX, node.gridY, nodeZ,
                              8.0f, IM_COL32(245, 200, 60, 45), IM_COL32(255, 255, 255, 200));
 
             if (ok) {
@@ -878,6 +893,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.8",
+    "1.0.9",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
