@@ -762,7 +762,7 @@ private:
         ep.isGrand = isGrand;
         if (s.AutoCalcParams) {
             ep.maxCharges = isGrand ? 15 : 5;
-            ep.maxStep    = 106.0f;
+            ep.maxStep    = 107.5f;
             ep.blastR     = 35.0f;
         } else {
             const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
@@ -1056,11 +1056,22 @@ private:
             for (size_t j = i + 1; j < nObj; ++j) {
                 const float dij = Dist2D(objs[i].x, objs[i].y, objs[j].x, objs[j].y);
                 if (dij > 1.0f && dij <= blastR * 1.96f) {
-                    candidates.push_back({
-                        0.5f * (objs[i].x + objs[j].x),
-                        0.5f * (objs[i].y + objs[j].y),
-                        0.5f * (objs[i].z + objs[j].z)
-                    });
+                    const float mx = 0.5f * (objs[i].x + objs[j].x);
+                    const float my = 0.5f * (objs[i].y + objs[j].y);
+                    const float mz = 0.5f * (objs[i].z + objs[j].z);
+                    candidates.push_back({ mx, my, mz });
+
+                    // Edge-intersection points of the two blast circles (covers both objects at maximum reach)
+                    const float halfD = 0.5f * dij;
+                    const float maxR  = blastR * 0.96f;
+                    if (maxR > halfD + 1.0f) {
+                        const float h = std::sqrt(maxR * maxR - halfD * halfD);
+                        const float nx = -(objs[j].y - objs[i].y) / dij;
+                        const float ny =  (objs[j].x - objs[i].x) / dij;
+                        candidates.push_back({ mx + nx * h, my + ny * h, mz });
+                        candidates.push_back({ mx - nx * h, my - ny * h, mz });
+                    }
+
                     for (size_t k = j + 1; k < nObj; ++k) {
                         if (Dist2D(objs[i].x, objs[i].y, objs[k].x, objs[k].y) <= blastR * 2.0f &&
                             Dist2D(objs[j].x, objs[j].y, objs[k].x, objs[k].y) <= blastR * 2.0f) {
@@ -1074,12 +1085,15 @@ private:
                 }
             }
         }
+        // Edge-clipping ring (0.88 * blastR) + mid ring (0.55 * blastR) around every weighted object
         for (const auto& o : objs) {
             if (o.weight < 30.0f) continue;
-            for (int d = 0; d < 8; ++d) {
-                const float ang = (6.2831853f * static_cast<float>(d)) / 8.0f;
-                const float off = blastR * 0.65f;
-                candidates.push_back({ o.x + std::cos(ang) * off, o.y + std::sin(ang) * off, o.z });
+            for (const float scale : { 0.55f, 0.88f }) {
+                const float off = blastR * scale;
+                for (int d = 0; d < 8; ++d) {
+                    const float ang = (6.2831853f * static_cast<float>(d)) / 8.0f;
+                    candidates.push_back({ o.x + std::cos(ang) * off, o.y + std::sin(ang) * off, o.z });
+                }
             }
         }
 
@@ -1161,7 +1175,7 @@ private:
             if (dGoal < 1.0f) return false;
             const float baseAng = std::atan2(gy - sy, gx - sx);
             static constexpr float kAngOffsets[] = { 0.0f, 0.45f, -0.45f, 0.90f, -0.90f, 1.35f, -1.35f };
-            static constexpr float kLenScales[]  = { 0.96f, 0.72f };
+            static constexpr float kLenScales[]  = { 0.995f, 0.78f };
 
             for (float scale : kLenScales) {
                 const float stepLen = (std::min)(dGoal, maxLen * scale);
