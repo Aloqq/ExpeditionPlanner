@@ -422,6 +422,7 @@ public:
         m_areaCounter = areaCounter;
         m_detonatorFound = false;
         m_detX = m_detY = m_detZ = 0.0f;
+        m_detonators.clear();
         m_cachedTargets.clear();
         m_cachedCoords.clear();
         m_diagEntities.clear();
@@ -522,17 +523,15 @@ public:
                 m_diagEntities[e.Id] = std::move(de);
             }
 
-            // 1. Detonator detection
+            // 1. Detonator detection (track all detonators on the map, pick nearest to player)
             if (e.EntityType != PluginSDK::EntityType::Monster &&
                 e.EntityType != PluginSDK::EntityType::Player &&
                 pathLower.find("detonator") != std::string::npos) {
-                if (!m_detonatorFound ||
-                    std::fabs(m_detX - e.GridPositionX) > 0.5f ||
-                    std::fabs(m_detY - e.GridPositionY) > 0.5f) {
-                    m_detonatorFound = true;
-                    m_detX = e.GridPositionX;
-                    m_detY = e.GridPositionY;
-                    m_detZ = e.TerrainHeight;
+                auto dit = m_detonators.find(e.Id);
+                if (dit == m_detonators.end() ||
+                    std::fabs(dit->second.gridX - e.GridPositionX) > 0.5f ||
+                    std::fabs(dit->second.gridY - e.GridPositionY) > 0.5f) {
+                    m_detonators[e.Id] = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
                     entityChanged = true;
                 }
                 continue;
@@ -688,10 +687,37 @@ public:
             }
         }
 
+        // Select the detonator closest to the player (handles maps with 2 separate expeditions)
+        uint32_t activeDetId = 0;
+        if (!m_detonators.empty()) {
+            m_detonatorFound = true;
+            if (snap.Player.IsValid) {
+                float bestD = 1e9f;
+                for (const auto& [did, det] : m_detonators) {
+                    const float d = Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, det.gridX, det.gridY);
+                    if (d < bestD) {
+                        bestD = d;
+                        activeDetId = did;
+                        m_detX = det.gridX;
+                        m_detY = det.gridY;
+                        m_detZ = det.terrainZ;
+                    }
+                }
+            } else {
+                const auto& det = m_detonators.begin()->second;
+                activeDetId = det.entityId;
+                m_detX = det.gridX;
+                m_detY = det.gridY;
+                m_detZ = det.terrainZ;
+            }
+        }
+        const bool detonatorSwitched = (activeDetId != m_lastActiveDetId);
+        if (detonatorSwitched) m_lastActiveDetId = activeDetId;
+
         const std::vector<PluginSDK::Runeshape> rawRuneshapes = ctx->Runeshape.Runeshapes();
         const int ninjaItems = ninja.GetStatus().itemCount;
         const bool bombsChanged = (liveBombs.size() != m_lastBombCount);
-        if (entityChanged || forceRecompute || m_dirty || bombsChanged ||
+        if (entityChanged || detonatorSwitched || forceRecompute || m_dirty || bombsChanged ||
             rawRuneshapes.size() != m_lastRuneshapeCount ||
             ninjaItems != m_lastNinjaItemCount ||
             (walkGrid.Valid() && !m_hadWalkGrid)) {
@@ -721,6 +747,8 @@ private:
     uint64_t m_areaCounter = 0;
     bool     m_detonatorFound = false;
     float    m_detX = 0.0f, m_detY = 0.0f, m_detZ = 0.0f;
+    std::unordered_map<uint32_t, PlacedBomb> m_detonators;
+    uint32_t m_lastActiveDetId = 0;
 
     std::unordered_map<uint32_t, TargetPoint> m_cachedTargets;
     std::unordered_map<uint32_t, CachedCoord> m_cachedCoords;
@@ -833,7 +861,9 @@ private:
             return;
         }
 
-        const bool isGrand = !rawRuneshapes.empty();
+        const std::string areaLower = ToAsciiLower(snap.CurrentAreaName);
+        const bool isGrand = (areaLower.find("logbook") != std::string::npos) ||
+                             (areaLower.find("grand") != std::string::npos);
         res.effective = ComputeEffectiveParams(ctx, isGrand, s, res.areaMods);
 
         for (const auto& [id, de] : m_diagEntities) {
@@ -983,13 +1013,16 @@ private:
         const int maxCharges = res.effective.maxCharges;
         const float maxStep  = res.effective.maxStep;
         const float blastR   = res.effective.blastR;
+        const float maxTotalReach = static_cast<float>(maxCharges) * maxStep + blastR;
 
         std::vector<WeightedObj> objs;
         std::vector<int> valuableRsIndices;
 
         bool anyValuableRs = false;
         for (const auto& rs : res.runeshapes) {
-            if (rs.hasCoords && !rs.completed && rs.isValuable) {
+            if (!rs.hasCoords || rs.completed) continue;
+            if (Dist2D(res.startX, res.startY, rs.gridX, rs.gridY) > maxTotalReach) continue;
+            if (rs.isValuable) {
                 anyValuableRs = true;
                 break;
             }
@@ -998,20 +1031,30 @@ private:
         for (int i = 0; i < static_cast<int>(res.runeshapes.size()); ++i) {
             const auto& rs = res.runeshapes[i];
             if (!rs.hasCoords || rs.completed) continue;
-            bool includeRs = rs.isValuable;
-            if (!includeRs && s.ActivePreset == RoutePreset::RuneshapeOnly && !anyValuableRs && fallbackRsPicked < 2) {
-                includeRs = true;
-                ++fallbackRsPicked;
+            // Ignore Runeshapes belonging to another far-away expedition encounter on the same map
+            if (Dist2D(res.startX, res.startY, rs.gridX, rs.gridY) > maxTotalReach) continue;
+
+            if (rs.isValuable || (s.ActivePreset == RoutePreset::RuneshapeOnly && !anyValuableRs && fallbackRsPicked < 2)) {
+                if (!rs.isValuable) ++fallbackRsPicked;
+                WeightedObj wo;
+                wo.x = rs.gridX;
+                wo.y = rs.gridY;
+                wo.z = rs.terrainZ;
+                wo.weight = (std::max)(200.0f, rs.bestDiv * s.RuneshapeDivWeight);
+                wo.runeshapeIdx = i;
+                objs.push_back(wo);
+                valuableRsIndices.push_back(static_cast<int>(objs.size()) - 1);
+            } else if (!res.effective.isGrand && s.ActivePreset != RoutePreset::RuneshapeOnly) {
+                // On normal maps (5 charges, ~3 Runeshapes), give secondary Runeshapes a bonus
+                // so remaining charges try to capture more runes alongside chests.
+                WeightedObj wo;
+                wo.x = rs.gridX;
+                wo.y = rs.gridY;
+                wo.z = rs.terrainZ;
+                wo.weight = 65.0f + rs.bestDiv * 200.0f;
+                wo.runeshapeIdx = i;
+                objs.push_back(wo);
             }
-            if (!includeRs) continue;
-            WeightedObj wo;
-            wo.x = rs.gridX;
-            wo.y = rs.gridY;
-            wo.z = rs.terrainZ;
-            wo.weight = (std::max)(200.0f, rs.bestDiv * s.RuneshapeDivWeight);
-            wo.runeshapeIdx = i;
-            objs.push_back(wo);
-            valuableRsIndices.push_back(static_cast<int>(objs.size()) - 1);
         }
 
         res.targetingRuneshape = !valuableRsIndices.empty();
@@ -1020,6 +1063,7 @@ private:
             for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
                 const auto& t = res.targets[i];
                 if (t.weight <= 0.0f) continue;
+                if (Dist2D(res.startX, res.startY, t.gridX, t.gridY) > maxTotalReach) continue;
                 if (s.ActivePreset == RoutePreset::RuneshapeCurrencyWaystone) {
                     if (t.kind != TargetKind::KaruiChest &&
                         t.kind != TargetKind::RareCurrencyChest &&
@@ -1376,6 +1420,7 @@ private:
                         if (st.covered[k]) continue;
                         const float dk = Dist2D(st.x, st.y, objs[k].x, objs[k].y);
                         if (dk <= maxStep) continue;
+                        if (minStepsToCover(st.x, st.y, objs[k].x, objs[k].y) > (remCharges - step)) continue;
                         const float val = objs[k].weight / (1.0f + dk * 0.005f);
                         if (val > bestGoalScore) {
                             bestGoalScore = val;
