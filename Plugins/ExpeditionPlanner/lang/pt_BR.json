@@ -73,5 +73,13 @@
   "win_ninja_ok": "poe.ninja: {league} (1 div = {chaos} c)",
   "win_profile_grand": "Grand",
   "win_profile_normal": "Normal",
-  "win_stats": "{mode} | Charges: {used}/{max} | Range: {step} | Radius: {rad} | Detonator: {det}"
+  "preset_auto": "Auto",
+  "preset_rs_only": "Runeshape Only",
+  "preset_rs_curr_way": "RS + Curr + Waystone",
+  "set_step_by_step": "Step-by-step on ground (show next charge only)",
+  "set_step_by_step_tip": "Shows only the next explosive placement on the ground and advances automatically as you place bombs.",
+  "set_w_waystone": "Waystones / Maps",
+  "win_ground_guide": "Ground guide",
+  "win_step_mode": "Step-by-step",
+  "win_stats": "{mode} | Charges: {used}/{max} (placed: {placed}) | Range: {step} | Radius: {rad} | Detonator: {det}"
 }

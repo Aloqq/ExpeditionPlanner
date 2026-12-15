@@ -188,14 +188,16 @@ public:
         BeginCard("##weights");
         Heading(ICON_FA_SCALE_BALANCED, I18n::Tr("set_weights_title"), I18n::Tr("set_weights_help"));
         const LabelColumn colW({
-            I18n::Tr("set_w_karui"), I18n::Tr("set_w_rare"), I18n::Tr("set_w_strong"),
-            I18n::Tr("set_w_curr"), I18n::Tr("set_w_relic"), I18n::Tr("set_w_other"),
-            I18n::Tr("set_w_other_chest")
+            I18n::Tr("set_w_karui"), I18n::Tr("set_w_rare"), I18n::Tr("set_w_waystone"),
+            I18n::Tr("set_w_strong"), I18n::Tr("set_w_curr"), I18n::Tr("set_w_relic"),
+            I18n::Tr("set_w_other"), I18n::Tr("set_w_other_chest")
         });
         colW.Row(I18n::Tr("set_w_karui"));
         routeDirty |= ImGui::SliderFloat("##wKarui", &m_settings.WeightKaruiChest, 0.0f, 350.0f, "%.0f");
         colW.Row(I18n::Tr("set_w_rare"));
         routeDirty |= ImGui::SliderFloat("##wRare", &m_settings.WeightRareCurrency, 0.0f, 350.0f, "%.0f");
+        colW.Row(I18n::Tr("set_w_waystone"));
+        routeDirty |= ImGui::SliderFloat("##wWaystone", &m_settings.WeightWaystoneChest, 0.0f, 350.0f, "%.0f");
         colW.Row(I18n::Tr("set_w_strong"));
         routeDirty |= ImGui::SliderFloat("##wStrong", &m_settings.WeightStrongbox, 0.0f, 350.0f, "%.0f");
         colW.Row(I18n::Tr("set_w_curr"));
@@ -217,6 +219,8 @@ public:
         Check(I18n::Tr("set_auto_show"), "autoShow", &m_settings.AutoShowOnExpedition);
         Check(I18n::Tr("set_draw_map"), "drawMap", &m_settings.DrawRouteOnLargeMap);
         Check(I18n::Tr("set_draw_world"), "drawWorld", &m_settings.DrawRouteInWorld);
+        Check(I18n::Tr("set_step_by_step"), "stepByStep", &m_settings.StepByStepGround,
+              I18n::Tr("set_step_by_step_tip"));
         Check(I18n::Tr("set_draw_radii"), "drawRadii", &m_settings.DrawBlastRadii);
         Check(I18n::Tr("set_draw_targets"), "drawTargets", &m_settings.DrawTargetMarkers);
         Check(I18n::Tr("set_draw_rs_labels"), "drawRsLabels", &m_settings.DrawRuneshapeLabels);
@@ -423,6 +427,28 @@ private:
             WriteDebugLog(plan);
         }
 
+        // Route preset buttons + ground guide toggles
+        auto presetBtn = [&](RoutePreset p, const char* key) {
+            const bool active = (m_settings.ActivePreset == p);
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.55f, 0.85f, 0.90f));
+            if (ImGui::SmallButton(I18n::TrId(key))) {
+                m_settings.ActivePreset = p;
+                m_analyzer.InvalidateRoute();
+            }
+            if (active) ImGui::PopStyleColor();
+        };
+        presetBtn(RoutePreset::Auto, "preset_auto");
+        ImGui::SameLine();
+        presetBtn(RoutePreset::RuneshapeOnly, "preset_rs_only");
+        ImGui::SameLine();
+        presetBtn(RoutePreset::RuneshapeCurrencyWaystone, "preset_rs_curr_way");
+
+        ImGui::Checkbox(I18n::TrId("win_ground_guide"), &m_settings.DrawRouteInWorld);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_settings.DrawRouteInWorld);
+        ImGui::Checkbox(I18n::TrId("win_step_mode"), &m_settings.StepByStepGround);
+        ImGui::EndDisabled();
+
         // Route mode banner
         ImGui::Separator();
         if (plan.targetingRuneshape) {
@@ -437,12 +463,13 @@ private:
         // Effective stats line
         {
             const std::string statsStr = I18n::TrF("win_stats", {
-                { "mode", I18n::Tr(plan.effective.isGrand ? "win_profile_grand" : "win_profile_normal") },
-                { "used", std::to_string(plan.route.size()) },
-                { "max",  std::to_string(plan.effective.maxCharges) },
-                { "step", FormatFloat(plan.effective.maxStep, 0) },
-                { "rad",  FormatFloat(plan.effective.blastR, 0) },
-                { "det",  I18n::Tr(plan.hasDetonator ? "win_det_yes" : "win_det_no") }
+                { "mode",   I18n::Tr(plan.effective.isGrand ? "win_profile_grand" : "win_profile_normal") },
+                { "used",   std::to_string(plan.route.size()) },
+                { "max",    std::to_string(plan.effective.maxCharges) },
+                { "placed", std::to_string(plan.placedBombs.size()) },
+                { "step",   FormatFloat(plan.effective.maxStep, 0) },
+                { "rad",    FormatFloat(plan.effective.blastR, 0) },
+                { "det",    I18n::Tr(plan.hasDetonator ? "win_det_yes" : "win_det_no") }
             });
             ImGui::TextUnformatted(statsStr.c_str());
         }
@@ -604,6 +631,10 @@ private:
                         col = IM_COL32(255, 215, 0, 240);
                         r = 6.5f;
                         break;
+                    case ExpRouter::TargetKind::WaystoneChest:
+                        col = IM_COL32(255, 95, 45, 245);
+                        r = 6.5f;
+                        break;
                     case ExpRouter::TargetKind::Strongbox:
                         col = IM_COL32(255, 65, 65, 240);
                         r = 6.5f;
@@ -728,6 +759,44 @@ private:
             }
         };
 
+        if (m_settings.StepByStepGround) {
+            const size_t placed = plan.placedBombs.size();
+            if (placed >= plan.route.size()) return; // all planned charges are already placed
+
+            const auto& node = plan.route[placed];
+            float fromX = plan.startX, fromY = plan.startY, fromZ = plan.startZ;
+            if (placed > 0) {
+                const auto& prevNode = plan.route[placed - 1];
+                fromX = prevNode.gridX;
+                fromY = prevNode.gridY;
+                fromZ = prevNode.terrainZ;
+            }
+
+            ImVec2 fromScreen, curScreen;
+            const bool okFrom = ctx()->Render.WorldToScreen(fromX * conv, fromY * conv, fromZ, fromScreen.x, fromScreen.y);
+            const bool okCur  = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ, curScreen.x, curScreen.y);
+
+            // Highlighted placement target ring on the ground
+            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+                             14.0f, IM_COL32(70, 235, 110, 45), IM_COL32(70, 235, 110, 230));
+            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+                             7.0f, IM_COL32(70, 235, 110, 90), IM_COL32(255, 255, 255, 240));
+
+            if (okCur) {
+                if (okFrom) {
+                    dl->AddLine(fromScreen, curScreen, IM_COL32(70, 235, 110, 220), 2.8f);
+                }
+                dl->AddCircleFilled(curScreen, 14.0f, IM_COL32(45, 195, 85, 245));
+                dl->AddCircle(curScreen, 14.0f, IM_COL32(255, 255, 255, 255), 0, 2.2f);
+                char numBuf[8];
+                std::snprintf(numBuf, sizeof(numBuf), "%d", node.index);
+                const ImVec2 nsz = ImGui::CalcTextSize(numBuf);
+                dl->AddText(ImVec2(curScreen.x - nsz.x * 0.5f, curScreen.y - nsz.y * 0.5f),
+                            IM_COL32(255, 255, 255, 255), numBuf);
+            }
+            return;
+        }
+
         ImVec2 prevScreen;
         bool hasPrev = ctx()->Render.WorldToScreen(plan.startX * conv, plan.startY * conv, plan.startZ,
                                                    prevScreen.x, prevScreen.y);
@@ -777,6 +846,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.3",
+    "1.0.4",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

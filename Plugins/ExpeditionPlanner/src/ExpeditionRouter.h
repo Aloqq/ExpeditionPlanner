@@ -28,6 +28,7 @@ enum class TargetKind : int {
     Runeshape = 0,
     KaruiChest,
     RareCurrencyChest,
+    WaystoneChest,
     Strongbox,
     CurrencyChest,
     Relic,
@@ -40,6 +41,7 @@ inline const char* TargetKindName(TargetKind k) {
         case TargetKind::Runeshape:         return "Runeshape";
         case TargetKind::KaruiChest:        return "KaruiChest";
         case TargetKind::RareCurrencyChest: return "RareCurrency";
+        case TargetKind::WaystoneChest:     return "Waystone";
         case TargetKind::Strongbox:         return "Strongbox";
         case TargetKind::CurrencyChest:     return "Currency";
         case TargetKind::Relic:             return "Relic";
@@ -131,6 +133,13 @@ struct EffectiveParams {
     float pctRadius    = 0.0f;
 };
 
+struct PlacedBomb {
+    uint32_t entityId = 0;
+    float    gridX    = 0.0f;
+    float    gridY    = 0.0f;
+    float    terrainZ = 0.0f;
+};
+
 struct RouteNode {
     int         index        = 0;
     float       gridX        = 0.0f;
@@ -160,6 +169,7 @@ struct PlanResult {
 
     int   coveredKarui       = 0;
     int   coveredRareCurr    = 0;
+    int   coveredWaystones   = 0;
     int   coveredStrongbox   = 0;
     int   coveredCurrChests  = 0;
     int   coveredRelics      = 0;
@@ -167,6 +177,7 @@ struct PlanResult {
 
     int   totalKarui         = 0;
     int   totalRareCurr      = 0;
+    int   totalWaystones     = 0;
     int   totalStrongbox     = 0;
     int   totalCurrChests    = 0;
     int   totalRelics        = 0;
@@ -175,6 +186,7 @@ struct PlanResult {
     std::vector<RuneshapeInfo> runeshapes;
     std::vector<TargetPoint>   targets;
     std::vector<RouteNode>     route;
+    std::vector<PlacedBomb>    placedBombs;
     std::vector<DiagEntity>    diagEntities;
     std::vector<AreaModInfo>   areaMods;
 };
@@ -385,6 +397,7 @@ public:
         m_diagEntities.clear();
         m_animatedCache.clear();
         m_baseNameCache.clear();
+        m_placedBombs.clear();
         ManualOverrides.clear();
         m_lastPlan = {};
         m_dirty = true;
@@ -415,6 +428,7 @@ public:
                 (pathLower.find("expedition") != std::string::npos) ||
                 (pathLower.find("runeshape") != std::string::npos) ||
                 (pathLower.find("kalguur") != std::string::npos) ||
+                (pathLower.find("explosive") != std::string::npos) ||
                 (pathLower.find("detonator") != std::string::npos);
 
             const bool isInterestingType =
@@ -490,7 +504,17 @@ public:
                 continue;
             }
 
-            // 2. Classify chests, strongboxes, relics, and special markers
+            // 1.5 Track placed explosives (for step-by-step ground guidance)
+            if (e.EntityType != PluginSDK::EntityType::Monster &&
+                e.EntityType != PluginSDK::EntityType::Player &&
+                pathLower.find("explosive") != std::string::npos &&
+                pathLower.find("indicator") == std::string::npos &&
+                pathLower.find("detonator") == std::string::npos) {
+                m_placedBombs[e.Id] = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                continue;
+            }
+
+            // 2. Classify chests, strongboxes, waystones, relics, and special markers
             TargetKind kind;
             bool isTarget = false;
             const std::string combined = pathLower + " " + animLower + " " + ToAsciiLower(e.TgtPath);
@@ -507,6 +531,11 @@ public:
                         combined.find("sealed") != std::string::npos ||
                         combined.find("kalguur") != std::string::npos) {
                         kind = TargetKind::KaruiChest;
+                    } else if (combined.find("waystone") != std::string::npos ||
+                               combined.find("_maps") != std::string::npos ||
+                               combined.find("/maps") != std::string::npos ||
+                               combined.find("mapchest") != std::string::npos) {
+                        kind = TargetKind::WaystoneChest;
                     } else if (combined.find("strongbox") != std::string::npos ||
                                combined.find("unique") != std::string::npos) {
                         kind = TargetKind::Strongbox;
@@ -533,6 +562,12 @@ public:
                 } else if (combined.find("currency") != std::string::npos) {
                     isTarget = true;
                     kind = TargetKind::CurrencyChest;
+                } else if (combined.find("waystone") != std::string::npos ||
+                           combined.find("_maps") != std::string::npos ||
+                           combined.find("/maps") != std::string::npos ||
+                           combined.find("mapchest") != std::string::npos) {
+                    isTarget = true;
+                    kind = TargetKind::WaystoneChest;
                 } else if (combined.find("strongbox") != std::string::npos ||
                            combined.find("unique") != std::string::npos) {
                     isTarget = true;
@@ -585,6 +620,12 @@ public:
             m_dirty = false;
             ++m_planVersion;
         }
+        m_lastPlan.placedBombs.clear();
+        for (const auto& [id, pb] : m_placedBombs) {
+            m_lastPlan.placedBombs.push_back(pb);
+        }
+        std::sort(m_lastPlan.placedBombs.begin(), m_lastPlan.placedBombs.end(),
+                  [](const PlacedBomb& a, const PlacedBomb& b) { return a.entityId < b.entityId; });
         return m_lastPlan;
     }
 
@@ -604,6 +645,7 @@ private:
     std::unordered_map<uint32_t, DiagEntity>  m_diagEntities;
     std::unordered_map<uint32_t, std::string> m_animatedCache;
     std::unordered_map<uint32_t, std::string> m_baseNameCache;
+    std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
 
     size_t     m_lastRuneshapeCount = 0;
     int        m_lastNinjaItemCount = -1;
@@ -616,6 +658,7 @@ private:
         switch (k) {
             case TargetKind::KaruiChest:        return s.WeightKaruiChest;
             case TargetKind::RareCurrencyChest: return s.WeightRareCurrency;
+            case TargetKind::WaystoneChest:     return s.WeightWaystoneChest;
             case TargetKind::Strongbox:         return s.WeightStrongbox;
             case TargetKind::CurrencyChest:     return s.WeightCurrencyChest;
             case TargetKind::Relic:             return s.WeightRelic;
@@ -821,6 +864,7 @@ private:
             switch (copy.kind) {
                 case TargetKind::KaruiChest:        ++res.totalKarui; break;
                 case TargetKind::RareCurrencyChest: ++res.totalRareCurr; break;
+                case TargetKind::WaystoneChest:     ++res.totalWaystones; break;
                 case TargetKind::Strongbox:         ++res.totalStrongbox; break;
                 case TargetKind::CurrencyChest:     ++res.totalCurrChests; break;
                 case TargetKind::Relic:             ++res.totalRelics; break;
@@ -857,12 +901,14 @@ private:
 
         for (int i = 0; i < static_cast<int>(res.runeshapes.size()); ++i) {
             const auto& rs = res.runeshapes[i];
-            if (!rs.hasCoords || !rs.isValuable || rs.completed) continue;
+            if (!rs.hasCoords || rs.completed) continue;
+            const bool forceRsOnly = (s.ActivePreset == RoutePreset::RuneshapeOnly);
+            if (!rs.isValuable && !forceRsOnly) continue;
             WeightedObj wo;
             wo.x = rs.gridX;
             wo.y = rs.gridY;
             wo.z = rs.terrainZ;
-            wo.weight = (std::max)(200.0f, rs.bestDiv * s.RuneshapeDivWeight);
+            wo.weight = (std::max)(forceRsOnly ? 50.0f : 200.0f, rs.bestDiv * s.RuneshapeDivWeight);
             wo.runeshapeIdx = i;
             objs.push_back(wo);
             valuableRsIndices.push_back(static_cast<int>(objs.size()) - 1);
@@ -870,16 +916,26 @@ private:
 
         res.targetingRuneshape = !valuableRsIndices.empty();
 
-        for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
-            const auto& t = res.targets[i];
-            if (t.weight <= 0.0f) continue;
-            WeightedObj wo;
-            wo.x = t.gridX;
-            wo.y = t.gridY;
-            wo.z = t.terrainZ;
-            wo.weight = t.weight;
-            wo.targetIdx = i;
-            objs.push_back(wo);
+        if (s.ActivePreset != RoutePreset::RuneshapeOnly) {
+            for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
+                const auto& t = res.targets[i];
+                if (t.weight <= 0.0f) continue;
+                if (s.ActivePreset == RoutePreset::RuneshapeCurrencyWaystone) {
+                    if (t.kind != TargetKind::KaruiChest &&
+                        t.kind != TargetKind::RareCurrencyChest &&
+                        t.kind != TargetKind::CurrencyChest &&
+                        t.kind != TargetKind::WaystoneChest) {
+                        continue;
+                    }
+                }
+                WeightedObj wo;
+                wo.x = t.gridX;
+                wo.y = t.gridY;
+                wo.z = t.terrainZ;
+                wo.weight = t.weight;
+                wo.targetIdx = i;
+                objs.push_back(wo);
+            }
         }
 
         if (objs.empty()) return;
@@ -1300,6 +1356,7 @@ private:
                         switch (tp.kind) {
                             case TargetKind::KaruiChest:        ++res.coveredKarui; break;
                             case TargetKind::RareCurrencyChest: ++res.coveredRareCurr; break;
+                            case TargetKind::WaystoneChest:     ++res.coveredWaystones; break;
                             case TargetKind::Strongbox:         ++res.coveredStrongbox; break;
                             case TargetKind::CurrencyChest:     ++res.coveredCurrChests; break;
                             case TargetKind::Relic:             ++res.coveredRelics; break;

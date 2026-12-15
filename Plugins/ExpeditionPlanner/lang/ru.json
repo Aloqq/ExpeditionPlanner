@@ -73,5 +73,13 @@
   "win_ninja_ok": "poe.ninja: {league} (1 div = {chaos} c)",
   "win_profile_grand": "Grand",
   "win_profile_normal": "Обычная",
-  "win_stats": "{mode} | Заряды: {used}/{max} | Шаг: {step} | Радиус: {rad} | Детонатор: {det}"
+  "preset_auto": "Авто",
+  "preset_rs_only": "Только Runeshape",
+  "preset_rs_curr_way": "RS + Валюта + Waystone",
+  "set_step_by_step": "По стадиям на земле (только следующий шаг)",
+  "set_step_by_step_tip": "Показывает на земле только следующую точку установки и переключается дальше по мере установки бомб.",
+  "set_w_waystone": "Waystone / Карты",
+  "win_ground_guide": "На земле",
+  "win_step_mode": "По стадиям",
+  "win_stats": "{mode} | Заряды: {used}/{max} (пост: {placed}) | Шаг: {step} | Радиус: {rad} | Детонатор: {det}"
 }

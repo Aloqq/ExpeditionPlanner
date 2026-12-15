@@ -8,10 +8,16 @@
 #include <sstream>
 #include <string>
 
+enum class RoutePreset : int {
+    Auto = 0,
+    RuneshapeOnly = 1,
+    RuneshapeCurrencyWaystone = 2
+};
+
 struct ExpeditionModeProfile {
     int   MaxCharges      = 15;
-    float MaxStepDist     = 115.0f;
-    float ExplosiveRadius = 55.0f;
+    float MaxStepDist     = 150.0f;
+    float ExplosiveRadius = 85.0f;
 };
 
 struct PlannerSettings {
@@ -31,15 +37,18 @@ struct PlannerSettings {
     bool  AutoApplyMapMods = true;
     bool  IncludeSleeping  = true;
 
-    // Target weights (Rune, Chests, Strongboxes, Other, Relic + Karui sealed chest)
+    // Target weights (Rune, Chests, Strongboxes, Waystones, Other, Relic + Karui sealed chest)
     float WeightRareCurrency  = 150.0f; // Chests: Rare Currency
     float WeightKaruiChest    = 180.0f; // Sealed / Karui high-currency chest
     float WeightCurrencyChest = 90.0f;  // Chests: Currency
+    float WeightWaystoneChest = 115.0f; // Chests: Waystones / Maps
     float WeightStrongbox     = 120.0f; // Strongboxes / Unique Red chests
     float WeightRelic         = 35.0f;  // Expedition Relics (remnants)
     float WeightOther         = 25.0f;  // Other (Logbook flags, etc.)
     float WeightOtherChest    = 0.0f;   // Generic non-currency chests
     float RuneshapeDivWeight  = 1000.0f;
+
+    RoutePreset ActivePreset  = RoutePreset::Auto;
 
     // UI & Overlay
     bool  ShowOverlayWindow    = true;
@@ -47,6 +56,7 @@ struct PlannerSettings {
     float OverlayOpacity       = 0.90f;
     bool  DrawRouteOnLargeMap  = true;
     bool  DrawRouteInWorld     = true;
+    bool  StepByStepGround     = true;
     bool  DrawBlastRadii       = false;
     bool  DrawTargetMarkers    = true;
     bool  DrawRuneshapeLabels  = true;
@@ -77,16 +87,19 @@ struct PlannerSettings {
         out << "  \"WeightRareCurrency\": " << WeightRareCurrency << ",\n";
         out << "  \"WeightKaruiChest\": " << WeightKaruiChest << ",\n";
         out << "  \"WeightCurrencyChest\": " << WeightCurrencyChest << ",\n";
+        out << "  \"WeightWaystoneChest\": " << WeightWaystoneChest << ",\n";
         out << "  \"WeightStrongbox\": " << WeightStrongbox << ",\n";
         out << "  \"WeightRelic\": " << WeightRelic << ",\n";
         out << "  \"WeightOther\": " << WeightOther << ",\n";
         out << "  \"WeightOtherChest\": " << WeightOtherChest << ",\n";
         out << "  \"RuneshapeDivWeight\": " << RuneshapeDivWeight << ",\n";
+        out << "  \"ActivePreset\": " << static_cast<int>(ActivePreset) << ",\n";
         out << "  \"ShowOverlayWindow\": " << (ShowOverlayWindow ? "true" : "false") << ",\n";
         out << "  \"AutoShowOnExpedition\": " << (AutoShowOnExpedition ? "true" : "false") << ",\n";
         out << "  \"OverlayOpacity\": " << OverlayOpacity << ",\n";
         out << "  \"DrawRouteOnLargeMap\": " << (DrawRouteOnLargeMap ? "true" : "false") << ",\n";
         out << "  \"DrawRouteInWorld\": " << (DrawRouteInWorld ? "true" : "false") << ",\n";
+        out << "  \"StepByStepGround\": " << (StepByStepGround ? "true" : "false") << ",\n";
         out << "  \"DrawBlastRadii\": " << (DrawBlastRadii ? "true" : "false") << ",\n";
         out << "  \"DrawTargetMarkers\": " << (DrawTargetMarkers ? "true" : "false") << ",\n";
         out << "  \"DrawRuneshapeLabels\": " << (DrawRuneshapeLabels ? "true" : "false") << ",\n";
@@ -136,17 +149,23 @@ struct PlannerSettings {
         getFloat("WeightRareCurrency", WeightRareCurrency);
         getFloat("WeightKaruiChest", WeightKaruiChest);
         getFloat("WeightCurrencyChest", WeightCurrencyChest);
+        getFloat("WeightWaystoneChest", WeightWaystoneChest);
         getFloat("WeightStrongbox", WeightStrongbox);
         getFloat("WeightRelic", WeightRelic);
         getFloat("WeightOther", WeightOther);
         getFloat("WeightOtherChest", WeightOtherChest);
         getFloat("RuneshapeDivWeight", RuneshapeDivWeight);
+        if (const auto* v = root.Get("ActivePreset")) {
+            const int pval = v->AsInt(0);
+            if (pval >= 0 && pval <= 2) ActivePreset = static_cast<RoutePreset>(pval);
+        }
 
         getBool("ShowOverlayWindow", ShowOverlayWindow);
         getBool("AutoShowOnExpedition", AutoShowOnExpedition);
         getFloat("OverlayOpacity", OverlayOpacity);
         getBool("DrawRouteOnLargeMap", DrawRouteOnLargeMap);
         getBool("DrawRouteInWorld", DrawRouteInWorld);
+        getBool("StepByStepGround", StepByStepGround);
         getBool("DrawBlastRadii", DrawBlastRadii);
         getBool("DrawTargetMarkers", DrawTargetMarkers);
         getBool("DrawRuneshapeLabels", DrawRuneshapeLabels);
