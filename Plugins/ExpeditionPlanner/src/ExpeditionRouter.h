@@ -1074,7 +1074,12 @@ private:
             }
         }
 
-        res.targetingRuneshape = !valuableRsIndices.empty();
+        const bool mapIsWorth = (res.maxRuneshapeDiv >= s.MinMapWorthDiv) || (res.totalKarui > 0);
+        // Only force Phase 1 Runeshape detour if user picked RuneshapeOnly OR the map/Runeshape is genuinely profitable
+        const bool useMandatoryPhase1 = (s.ActivePreset == RoutePreset::RuneshapeOnly) ||
+                                        (mapIsWorth && !valuableRsIndices.empty());
+
+        res.targetingRuneshape = useMandatoryPhase1;
 
         if (s.ActivePreset != RoutePreset::RuneshapeOnly) {
             for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
@@ -1225,6 +1230,9 @@ private:
             walkGrid.SnapWalkable(curX, curY, 10);
         }
 
+        const float chainStartX = curX;
+        const float chainStartY = curY;
+
         if (remainingCharges <= 0) return;
 
         // Try direct step or angled detour steps around obstacles toward (gx, gy)
@@ -1271,7 +1279,8 @@ private:
             std::vector<Candidate> steps;
         };
 
-        // Phase 1: Reachable-constrained Beam Search to every valuable Runeshape
+        // Phase 1: Reachable-constrained Beam Search to every valuable Runeshape (only when map is profitable or RuneshapeOnly)
+        if (useMandatoryPhase1) {
         for (int rsObjIdx : valuableRsIndices) {
             if (covered[rsObjIdx]) continue;
             const int remBudget = remainingCharges - static_cast<int>(rawSteps.size());
@@ -1376,6 +1385,7 @@ private:
                     curZ = best->steps[si].z;
                 }
             }
+        }
         }
 
         // Phase 2: Beam Search for remaining charges (maximize total weight)
@@ -1510,8 +1520,8 @@ private:
 
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i + 1 < rawSteps.size(); ++i) {
-                const float prevX = (i == 0) ? curX : rawSteps[i - 1].x;
-                const float prevY = (i == 0) ? curY : rawSteps[i - 1].y;
+                const float prevX = (i == 0) ? chainStartX : rawSteps[i - 1].x;
+                const float prevY = (i == 0) ? chainStartY : rawSteps[i - 1].y;
                 const float nextX = rawSteps[i + 1].x;
                 const float nextY = rawSteps[i + 1].y;
                 const float origX = rawSteps[i].x;
@@ -1562,8 +1572,8 @@ private:
 
         // Remove redundant empty steps if prev -> next is already directly reachable
         for (size_t i = 0; i < rawSteps.size(); ) {
-            const float prevX = (i == 0) ? curX : rawSteps[i - 1].x;
-            const float prevY = (i == 0) ? curY : rawSteps[i - 1].y;
+            const float prevX = (i == 0) ? chainStartX : rawSteps[i - 1].x;
+            const float prevY = (i == 0) ? chainStartY : rawSteps[i - 1].y;
             bool emptyCover = true;
             for (size_t k = 0; k < nObj; ++k) {
                 if (Dist2D(rawSteps[i].x, rawSteps[i].y, objs[k].x, objs[k].y) <= blastR) {
@@ -1592,8 +1602,8 @@ private:
 
         // Materialize final RouteNodes & coverage stats (numbered after alreadyPlaced)
         std::vector<bool> finalCov = covered;
-        float prevX = curX;
-        float prevY = curY;
+        float prevX = chainStartX;
+        float prevY = chainStartY;
         for (size_t i = 0; i < rawSteps.size(); ++i) {
             RouteNode node;
             node.index    = alreadyPlaced + static_cast<int>(i) + 1;
