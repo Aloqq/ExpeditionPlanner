@@ -1,22 +1,38 @@
 # ExpeditionPlanner
 
-POEFixer v6 plugin for Path of Exile 2 Expedition & Grand Expedition:
+Плагин для **POEFixer (SDK v6)** под Path of Exile 2, который заменяет стандартный планировщик экспедиции и строит оптимальную цепочку взрывчатки с опорой на живые цены **poe.ninja**.
 
-- **poe.ninja price check** (PoE 2 Exchange API with host `poe2scout` fallback).
-- **Tiered Runeshape overview** (`S / A / B / Trash`) on map entry with manual target overrides.
-- **Custom explosive chain planner**:
-  - Guarantees inclusion of Runeshapes above your minimum price threshold.
-  - Maximizes total target weight (Karui/Sealed chests, Rare Currency, Strongboxes, Currency, Relics, Other).
-  - Cluster-packing & forward circle shifting toward the next step to save chain distance.
-  - Separate profiles for Grand Expedition and Normal Expedition + automatic scaling from map modifiers.
-  - Large map + 3D ground overlay.
+## Основные возможности
 
-## Build
+- **Прайс-чек с poe.ninja** — загрузка актуальных цен PoE 2 Exchange API (с автоматическим выбором лиги и фоллбэком на `poe2scout`).
+- **Тиры Runeshape при входе на карту** — сортировка монолитов по тирам (`S / A / B / Trash`), настраиваемый минимальный порог цены, просмотр всех рецептов и ручное управление целью (`Авто / +Цель / Игнор`).
+- **Собственный маршрутизатор цепи взрывчатки**:
+  - все Runeshape дороже минимального порога обязательно включаются в маршрут;
+  - если все Runeshape ниже порога («мусор»), цепь строится чисто по ценным сундукам и валюте;
+  - **оптимизация кластеров** — накрывает одним кругом несколько сундуков с максимальным суммарным весом;
+  - **смещение кругов вперёд** — не ставит круг в центр одиночной цели, а сдвигает его в сторону следующего шага цепи, экономя дистанцию;
+  - **отдельные профили для Grand и обычных экспедиций** + автоучёт модов карты (радиус, дистанция, число бомб).
+- **Настраиваемые веса целей** — замурованный сундук (Каруи), редкая валюта, ларцы/уники (`Strongbox`), валютный сундук, реликвии (`Relic`), прочее (`Other`).
+- **Отрисовка на большой карте и 3D на земле** — линия цепи, нумерация зарядов `1..N`, круги радиуса взрыва, подсветка целей и тир-бейджи.
 
-Open `ExpeditionPlanner.sln` in Visual Studio (x64 Release) or run MSBuild:
+## Установка (готовая сборка)
+
+### Способ 1: через POEFixer (рекомендуется)
+1. Откройте **POEFixer → Plugins → Plugin Manager → Add from GitHub**.
+2. Вставьте ссылку: `https://github.com/Aloqq/ExpeditionPlanner`
+3. Плагин скачается, установится и включится автоматически (дальнейшие обновления будут приходить сами).
+
+### Способ 2: вручную из Releases
+1. Скачайте `ExpeditionPlanner.zip` со страницы [Releases](https://github.com/Aloqq/ExpeditionPlanner/releases/latest).
+2. Распакуйте архив в корневую папку POEFixer (чтобы получился путь `Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`).
+3. Перезапустите POEFixer и включите **Expedition Planner** во вкладке **Plugins**.
+
+## Сборка из исходников
+
+Откройте `ExpeditionPlanner.sln` в Visual Studio (Release | x64) или соберите через MSBuild:
 
 ```powershell
 MSBuild.exe ExpeditionPlanner.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-Output DLL: `x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`.
+Готовая DLL появится в `x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`.
