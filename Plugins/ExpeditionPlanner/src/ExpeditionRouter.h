@@ -305,6 +305,72 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
     return out.str();
 }
 
+struct WalkGridView {
+    const uint8_t* data = nullptr;
+    int            w = 0;
+    int            h = 0;
+    size_t         sizeBytes = 0;
+
+    bool Valid() const { return data != nullptr && w > 0 && h > 0 && sizeBytes > 0; }
+
+    bool IsWalkable(int gx, int gy) const {
+        if (!Valid()) return true; // no grid => don't block
+        if (gx < 0 || gy < 0 || gx >= w || gy >= h) return false;
+        const size_t rowStride = static_cast<size_t>(w / 2);
+        const size_t idx = static_cast<size_t>(gy) * rowStride + static_cast<size_t>(gx / 2);
+        if (idx >= sizeBytes) return false;
+        const uint8_t nib = (gx & 1) ? (data[idx] >> 4) : (data[idx] & 0x0F);
+        return nib != 0;
+    }
+
+    bool IsWalkableF(float gx, float gy) const {
+        return IsWalkable(static_cast<int>(std::lround(gx)), static_cast<int>(std::lround(gy)));
+    }
+
+    // Snap a coordinate to the nearest walkable cell within maxRadius cells.
+    bool SnapWalkable(float& gx, float& gy, int maxRadius = 14) const {
+        if (!Valid()) return true;
+        const int cx = static_cast<int>(std::lround(gx));
+        const int cy = static_cast<int>(std::lround(gy));
+        if (IsWalkable(cx, cy)) return true;
+
+        for (int r = 1; r <= maxRadius; ++r) {
+            for (int dy = -r; dy <= r; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (std::abs(dx) != r && std::abs(dy) != r) continue;
+                    if (IsWalkable(cx + dx, cy + dy)) {
+                        gx = static_cast<float>(cx + dx);
+                        gy = static_cast<float>(cy + dy);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Line-of-sight check across the walkable grid: rejects paths crossing walls/tents/cliffs.
+    bool HasClearPath(float x1, float y1, float x2, float y2) const {
+        if (!Valid()) return true;
+        const float dist = std::hypot(x2 - x1, y2 - y1);
+        if (dist < 2.0f) return true;
+        const int steps = static_cast<int>(std::ceil(dist / 2.0f));
+        int blockedRun = 0;
+        for (int i = 1; i < steps; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(steps);
+            const float px = x1 + (x2 - x1) * t;
+            const float py = y1 + (y2 - y1) * t;
+            if (!IsWalkableF(px, py)) {
+                ++blockedRun;
+                if (blockedRun >= 4) return false; // >= ~8 grid units of solid obstacle
+            } else {
+                blockedRun = 0;
+            }
+        }
+        return true;
+    }
+};
+
 class ExpeditionAnalyzer {
 public:
     // Manual per-Runeshape overrides: +1 = force target, -1 = force ignore, 0 = auto
@@ -332,6 +398,7 @@ public:
                              const PluginSDK::Context* ctx,
                              const NinjaPricerClient& ninja,
                              const PlannerSettings& settings,
+                             const WalkGridView& walkGrid,
                              bool forceRecompute) {
         if (snap.AreaChangeCounter != m_areaCounter) {
             ResetArea(snap.AreaChangeCounter);
@@ -347,12 +414,11 @@ public:
             const bool isExpPath =
                 (pathLower.find("expedition") != std::string::npos) ||
                 (pathLower.find("runeshape") != std::string::npos) ||
-                (pathLower.find("detonator") != std::string::npos) ||
-                (pathLower.find("strongbox") != std::string::npos);
+                (pathLower.find("kalguur") != std::string::npos) ||
+                (pathLower.find("detonator") != std::string::npos);
 
             const bool isInterestingType =
                 isExpPath ||
-                e.EntityType == PluginSDK::EntityType::Chest ||
                 e.EntityType == PluginSDK::EntityType::ExpeditionMarker ||
                 e.EntityType == PluginSDK::EntityType::ExpeditionRemnant ||
                 e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest;
@@ -434,31 +500,25 @@ public:
                 isTarget = true;
                 kind = TargetKind::Relic;
             } else if (e.EntityType == PluginSDK::EntityType::Chest ||
-                       e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest ||
-                       e.EntitySubtype == PluginSDK::EntitySubtype::Strongbox ||
-                       e.EntitySubtype == PluginSDK::EntitySubtype::JewellerStrongbox ||
-                       e.EntitySubtype == PluginSDK::EntitySubtype::ResearcherStrongbox ||
-                       e.EntitySubtype == PluginSDK::EntitySubtype::LargeStrongbox) {
-                isTarget = true;
-                if (combined.find("karui") != std::string::npos ||
-                    combined.find("sealed") != std::string::npos ||
-                    combined.find("kalguur") != std::string::npos) {
-                    kind = TargetKind::KaruiChest;
-                } else if (combined.find("strongbox") != std::string::npos ||
-                           combined.find("unique") != std::string::npos ||
-                           e.EntitySubtype == PluginSDK::EntitySubtype::Strongbox ||
-                           e.EntitySubtype == PluginSDK::EntitySubtype::JewellerStrongbox ||
-                           e.EntitySubtype == PluginSDK::EntitySubtype::ResearcherStrongbox ||
-                           e.EntitySubtype == PluginSDK::EntitySubtype::LargeStrongbox) {
-                    kind = TargetKind::Strongbox;
-                } else if (combined.find("rarecurrency") != std::string::npos ||
-                           combined.find("rare_currency") != std::string::npos ||
-                           (combined.find("currency") != std::string::npos && e.Rarity >= 2)) {
-                    kind = TargetKind::RareCurrencyChest;
-                } else if (combined.find("currency") != std::string::npos) {
-                    kind = TargetKind::CurrencyChest;
-                } else {
-                    kind = TargetKind::OtherChest;
+                       e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest) {
+                if (isExpPath || e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest) {
+                    isTarget = true;
+                    if (combined.find("karui") != std::string::npos ||
+                        combined.find("sealed") != std::string::npos ||
+                        combined.find("kalguur") != std::string::npos) {
+                        kind = TargetKind::KaruiChest;
+                    } else if (combined.find("strongbox") != std::string::npos ||
+                               combined.find("unique") != std::string::npos) {
+                        kind = TargetKind::Strongbox;
+                    } else if (combined.find("rarecurrency") != std::string::npos ||
+                               combined.find("rare_currency") != std::string::npos ||
+                               (combined.find("currency") != std::string::npos && e.Rarity >= 2)) {
+                        kind = TargetKind::RareCurrencyChest;
+                    } else if (combined.find("currency") != std::string::npos) {
+                        kind = TargetKind::CurrencyChest;
+                    } else {
+                        kind = TargetKind::OtherChest;
+                    }
                 }
             } else if (e.EntityType == PluginSDK::EntityType::ExpeditionMarker) {
                 // Only capture markers that actually represent chests/logbooks/flags (skip plain monster markers)
@@ -516,10 +576,12 @@ public:
         const int ninjaItems = ninja.GetStatus().itemCount;
         if (entityChanged || forceRecompute || m_dirty ||
             rawRuneshapes.size() != m_lastRuneshapeCount ||
-            ninjaItems != m_lastNinjaItemCount) {
+            ninjaItems != m_lastNinjaItemCount ||
+            (walkGrid.Valid() && !m_hadWalkGrid)) {
+            m_hadWalkGrid = walkGrid.Valid();
             m_lastRuneshapeCount = rawRuneshapes.size();
             m_lastNinjaItemCount = ninjaItems;
-            RebuildPlan(snap, ctx, rawRuneshapes, ninja, settings);
+            RebuildPlan(snap, ctx, rawRuneshapes, ninja, settings, walkGrid);
             m_dirty = false;
             ++m_planVersion;
         }
@@ -545,6 +607,7 @@ private:
 
     size_t     m_lastRuneshapeCount = 0;
     int        m_lastNinjaItemCount = -1;
+    bool       m_hadWalkGrid = false;
     bool       m_dirty = true;
     uint64_t   m_planVersion = 0;
     PlanResult m_lastPlan;
@@ -621,7 +684,8 @@ private:
                      const PluginSDK::Context* ctx,
                      const std::vector<PluginSDK::Runeshape>& rawRuneshapes,
                      const NinjaPricerClient& ninja,
-                     const PlannerSettings& s) {
+                     const PlannerSettings& s,
+                     const WalkGridView& walkGrid) {
         PlanResult res;
         res.areaName      = snap.CurrentAreaName;
         res.areaCounter   = snap.AreaChangeCounter;
@@ -761,7 +825,7 @@ private:
         }
 
         // 3. Build & optimize chain
-        BuildRouteInternal(res, s);
+        BuildRouteInternal(res, s, walkGrid);
 
         m_lastPlan = std::move(res);
     }
@@ -777,7 +841,7 @@ private:
         float x = 0.0f, y = 0.0f, z = 0.0f;
     };
 
-    static void BuildRouteInternal(PlanResult& res, const PlannerSettings& s) {
+    static void BuildRouteInternal(PlanResult& res, const PlannerSettings& s, const WalkGridView& walkGrid) {
         const int maxCharges = res.effective.maxCharges;
         const float maxStep  = res.effective.maxStep;
         const float blastR   = res.effective.blastR;
@@ -857,10 +921,11 @@ private:
             }
         }
 
-        // Deduplicate candidates closer than 4 grid units to keep search fast
+        // Deduplicate candidates and snap to walkable cells (never place charges inside walls/tents)
         std::vector<Candidate> uniqueCands;
         uniqueCands.reserve(candidates.size());
-        for (const auto& c : candidates) {
+        for (auto c : candidates) {
+            if (!walkGrid.SnapWalkable(c.x, c.y, 12)) continue;
             bool dup = false;
             for (const auto& u : uniqueCands) {
                 if (Dist2D(c.x, c.y, u.x, u.y) < 4.0f) {
@@ -882,6 +947,36 @@ private:
         float curX = res.startX;
         float curY = res.startY;
         float curZ = res.startZ;
+        walkGrid.SnapWalkable(curX, curY, 10);
+
+        // Try direct step or angled detour steps around obstacles toward (gx, gy)
+        auto findNavigableStepToward = [&](float sx, float sy, float sz,
+                                           float gx, float gy, float gz,
+                                           float maxLen,
+                                           float& outX, float& outY, float& outZ) -> bool {
+            const float dGoal = Dist2D(sx, sy, gx, gy);
+            if (dGoal < 1.0f) return false;
+            const float baseAng = std::atan2(gy - sy, gx - sx);
+            static constexpr float kAngOffsets[] = { 0.0f, 0.45f, -0.45f, 0.90f, -0.90f, 1.35f, -1.35f };
+            static constexpr float kLenScales[]  = { 0.96f, 0.72f };
+
+            for (float scale : kLenScales) {
+                const float stepLen = (std::min)(dGoal, maxLen * scale);
+                for (float da : kAngOffsets) {
+                    const float ang = baseAng + da;
+                    float nx = sx + std::cos(ang) * stepLen;
+                    float ny = sy + std::sin(ang) * stepLen;
+                    if (!walkGrid.SnapWalkable(nx, ny, 8)) continue;
+                    if (Dist2D(sx, sy, nx, ny) > maxLen) continue;
+                    if (!walkGrid.HasClearPath(sx, sy, nx, ny)) continue;
+                    outX = nx;
+                    outY = ny;
+                    outZ = sz + (gz - sz) * (stepLen / dGoal);
+                    return true;
+                }
+            }
+            return false;
+        };
 
         auto minStepsToCover = [&](float px, float py, float gx, float gy) -> int {
             const float d = Dist2D(px, py, gx, gy);
@@ -932,6 +1027,7 @@ private:
                         const float dStep = Dist2D(st.x, st.y, c.x, c.y);
                         if (dStep < 4.0f || dStep > maxStep) continue;
                         if (minStepsToCover(c.x, c.y, goal.x, goal.y) > leftAfterThis) continue;
+                        if (!walkGrid.HasClearPath(st.x, st.y, c.x, c.y)) continue;
 
                         BeamState nxt = st;
                         nxt.x = c.x;
@@ -953,12 +1049,8 @@ private:
                         else nextBeam.push_back(std::move(nxt));
                     }
 
-                    if (dGoal > 1.0f) {
-                        const float stepLen = (std::min)(dGoal, maxStep * 0.96f);
-                        const float t = stepLen / dGoal;
-                        const float nx = st.x + (goal.x - st.x) * t;
-                        const float ny = st.y + (goal.y - st.y) * t;
-                        const float nz = st.z + (goal.z - st.z) * t;
+                    float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                    if (findNavigableStepToward(st.x, st.y, st.z, goal.x, goal.y, goal.z, maxStep, nx, ny, nz)) {
                         if (minStepsToCover(nx, ny, goal.x, goal.y) <= leftAfterThis) {
                             BeamState nxt = st;
                             nxt.x = nx;
@@ -1027,6 +1119,7 @@ private:
                     for (const auto& c : candidates) {
                         const float d = Dist2D(st.x, st.y, c.x, c.y);
                         if (d < 4.0f || d > maxStep) continue;
+                        if (!walkGrid.HasClearPath(st.x, st.y, c.x, c.y)) continue;
 
                         float gain = 0.0f;
                         for (size_t k = 0; k < nObj; ++k) {
@@ -1074,23 +1167,24 @@ private:
                     }
                     if (bestGoal >= 0 && (!anyLocal || step + 1 < remCharges)) {
                         const auto& g = objs[bestGoal];
-                        const float d = Dist2D(st.x, st.y, g.x, g.y);
-                        const float t = (maxStep * 0.96f) / d;
-                        BeamState nxt = st;
-                        nxt.x = st.x + (g.x - st.x) * t;
-                        nxt.y = st.y + (g.y - st.y) * t;
-                        nxt.z = st.z + (g.z - st.z) * t;
-                        float gain = 0.0f;
-                        for (size_t k = 0; k < nObj; ++k) {
-                            if (!nxt.covered[k] && Dist2D(nxt.x, nxt.y, objs[k].x, objs[k].y) <= blastR) {
-                                nxt.covered[k] = true;
-                                gain += objs[k].weight;
+                        float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+                        if (findNavigableStepToward(st.x, st.y, st.z, g.x, g.y, g.z, maxStep, nx, ny, nz)) {
+                            BeamState nxt = st;
+                            nxt.x = nx;
+                            nxt.y = ny;
+                            nxt.z = nz;
+                            float gain = 0.0f;
+                            for (size_t k = 0; k < nObj; ++k) {
+                                if (!nxt.covered[k] && Dist2D(nxt.x, nxt.y, objs[k].x, objs[k].y) <= blastR) {
+                                    nxt.covered[k] = true;
+                                    gain += objs[k].weight;
+                                }
                             }
+                            nxt.score += gain;
+                            nxt.heuristic = nxt.score + 0.25f * bestGoalScore;
+                            nxt.steps.push_back({ nxt.x, nxt.y, nxt.z });
+                            nextBeam.push_back(std::move(nxt));
                         }
-                        nxt.score += gain;
-                        nxt.heuristic = nxt.score + 0.25f * bestGoalScore;
-                        nxt.steps.push_back({ nxt.x, nxt.y, nxt.z });
-                        nextBeam.push_back(std::move(nxt));
                     }
                 }
 
@@ -1150,7 +1244,10 @@ private:
                     const float tx = origX + (nextX - origX) * mid;
                     const float ty = origY + (nextY - origY) * mid;
 
-                    bool ok = (Dist2D(prevX, prevY, tx, ty) <= maxStep * 0.97f);
+                    bool ok = (Dist2D(prevX, prevY, tx, ty) <= maxStep * 0.97f) &&
+                              walkGrid.IsWalkableF(tx, ty) &&
+                              walkGrid.HasClearPath(prevX, prevY, tx, ty) &&
+                              walkGrid.HasClearPath(tx, ty, nextX, nextY);
                     if (ok) {
                         for (size_t k : assigned[i]) {
                             if (Dist2D(tx, ty, objs[k].x, objs[k].y) > blastR * 0.95f) {

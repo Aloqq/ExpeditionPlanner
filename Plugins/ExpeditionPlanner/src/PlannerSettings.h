@@ -25,8 +25,8 @@ struct PlannerSettings {
     float MinTargetRuneshapeDiv = 0.20f; // below this = "trash", build chain by chests/currency
 
     // Separate profiles for Grand Expedition (with Runeshapes) and Normal Expedition
-    ExpeditionModeProfile GrandProfile  { 15, 115.0f, 55.0f };
-    ExpeditionModeProfile NormalProfile { 5,  115.0f, 55.0f };
+    ExpeditionModeProfile GrandProfile  { 15, 140.0f, 75.0f };
+    ExpeditionModeProfile NormalProfile { 5,  140.0f, 75.0f };
     bool  AutoApplyMapMods = true;
     bool  IncludeSleeping  = true;
 

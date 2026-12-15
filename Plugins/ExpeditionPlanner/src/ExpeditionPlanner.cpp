@@ -41,6 +41,7 @@ public:
     }
 
     void OnDisable() override {
+        m_walkable.Reset();
         if (m_sleepingScanActive) {
             ctx()->Overlay.SetEntityScanFlags(0);
             m_sleepingScanActive = false;
@@ -239,7 +240,19 @@ public:
 
         SetSleepingScan(m_settings.IncludeSleeping);
 
-        const auto& plan = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, false);
+        auto currentWalk = ctx()->Terrain.GetWalkableGrid();
+        if (currentWalk.Data() != m_walkable.Data()) {
+            m_walkable = std::move(currentWalk);
+        }
+        ExpRouter::WalkGridView walkView;
+        if (m_walkable.Valid()) {
+            walkView.data      = m_walkable.Data();
+            walkView.w         = m_walkable.Width();
+            walkView.h         = m_walkable.Height();
+            walkView.sizeBytes = m_walkable.SizeBytes();
+        }
+
+        const auto& plan = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, walkView, false);
         if (m_analyzer.PlanVersion() != m_lastLoggedVersion) {
             m_lastLoggedVersion = m_analyzer.PlanVersion();
             if (plan.hasExpedition) {
@@ -280,6 +293,7 @@ private:
     PlannerSettings               m_settings;
     NinjaPricerClient             m_ninja;
     ExpRouter::ExpeditionAnalyzer m_analyzer;
+    PluginSDK::WalkableGridHandle m_walkable;
 
     bool     m_sleepingScanActive = false;
     bool     m_wantsInputActive   = false;
@@ -741,6 +755,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.0",
+    "1.0.1",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
