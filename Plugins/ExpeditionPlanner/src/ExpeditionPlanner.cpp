@@ -804,10 +804,31 @@ private:
             const bool onScreen = okCur && curScreen.x >= 20.0f && curScreen.x <= sz.Width - 20.0f &&
                                   curScreen.y >= 20.0f && curScreen.y <= sz.Height - 20.0f;
 
-            if (onScreen) {
-                if (okFrom) {
-                    dl->AddLine(fromScreen, curScreen, IM_COL32(70, 235, 110, 220), 2.8f);
+            // Always draw a terrain-following guide line from the previous point / placed bomb toward the next step
+            // (split into segments so the line stays visible leading off-screen even when the target is outside view).
+            {
+                constexpr int kLineSegs = 8;
+                ImVec2 prevSeg{};
+                bool hasPrevSeg = false;
+                for (int s = 0; s <= kLineSegs; ++s) {
+                    const float t = static_cast<float>(s) / static_cast<float>(kLineSegs);
+                    const float sx = fromX + (node.gridX - fromX) * t;
+                    const float sy = fromY + (node.gridY - fromY) * t;
+                    const float szSeg = groundZAt(sx, sy, nodeZ);
+                    ImVec2 sp;
+                    if (ctx()->Render.WorldToScreen(sx * conv, sy * conv, szSeg, sp.x, sp.y)) {
+                        if (hasPrevSeg) {
+                            dl->AddLine(prevSeg, sp, IM_COL32(70, 235, 110, 225), 3.0f);
+                        }
+                        prevSeg = sp;
+                        hasPrevSeg = true;
+                    } else {
+                        hasPrevSeg = false;
+                    }
                 }
+            }
+
+            if (onScreen) {
                 dl->AddCircleFilled(curScreen, 14.0f, IM_COL32(45, 195, 85, 245));
                 dl->AddCircle(curScreen, 14.0f, IM_COL32(255, 255, 255, 255), 0, 2.2f);
                 char numBuf[8];
@@ -893,6 +914,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.9",
+    "1.1.0",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
