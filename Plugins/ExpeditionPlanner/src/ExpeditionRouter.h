@@ -164,6 +164,9 @@ struct PlanResult {
     EffectiveParams effective;
 
     bool  targetingRuneshape = false;
+    bool  hasBoss            = false;
+    float maxRuneshapeDiv    = 0.0f;
+    float sumValuableRsDiv   = 0.0f;
     float totalRouteDiv      = 0.0f;
     float totalRouteScore    = 0.0f;
 
@@ -421,6 +424,7 @@ public:
     void ResetArea(uint64_t areaCounter) {
         m_areaCounter = areaCounter;
         m_detonatorFound = false;
+        m_bossFound      = false;
         m_detX = m_detY = m_detZ = 0.0f;
         m_detonators.clear();
         m_cachedTargets.clear();
@@ -499,6 +503,11 @@ public:
                     }
                 }
                 m_baseNameCache[e.Id] = baseName;
+            }
+
+            if (isExpPath && e.EntityType == PluginSDK::EntityType::Monster &&
+                (e.Rarity >= 3 || pathLower.find("boss") != std::string::npos)) {
+                m_bossFound = true;
             }
 
             // Record diagnostics for expedition-related entities (or non-ordinary chests)
@@ -746,6 +755,7 @@ private:
 
     uint64_t m_areaCounter = 0;
     bool     m_detonatorFound = false;
+    bool     m_bossFound      = false;
     float    m_detX = 0.0f, m_detY = 0.0f, m_detZ = 0.0f;
     std::unordered_map<uint32_t, PlacedBomb> m_detonators;
     uint32_t m_lastActiveDetId = 0;
@@ -854,6 +864,7 @@ private:
         res.areaName      = snap.CurrentAreaName;
         res.areaCounter   = snap.AreaChangeCounter;
         res.hasDetonator  = m_detonatorFound;
+        res.hasBoss       = m_bossFound;
         res.placedBombs   = liveBombs;
         res.hasExpedition = m_detonatorFound || !rawRuneshapes.empty() || !m_cachedTargets.empty();
         if (!res.hasExpedition) {
@@ -950,6 +961,9 @@ private:
             }
 
             info.tier = ClassifyTier(info.bestDiv, s);
+            if (!info.completed) {
+                res.maxRuneshapeDiv = (std::max)(res.maxRuneshapeDiv, info.bestDiv);
+            }
 
             int ov = 0;
             if (auto oit = ManualOverrides.find(info.entityId); oit != ManualOverrides.end()) {
@@ -963,6 +977,9 @@ private:
                 info.isValuable = false;
             } else {
                 info.isValuable = (info.bestDiv >= s.MinTargetRuneshapeDiv);
+            }
+            if (info.isValuable) {
+                res.sumValuableRsDiv += info.bestDiv;
             }
 
             res.runeshapes.push_back(std::move(info));

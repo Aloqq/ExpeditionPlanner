@@ -143,7 +143,8 @@ public:
         Heading(ICON_FA_LAYER_GROUP, I18n::Tr("set_tiers_title"), I18n::Tr("set_tiers_help"));
         const LabelColumn colTiers({
             I18n::Tr("set_tier_s"), I18n::Tr("set_tier_a"),
-            I18n::Tr("set_tier_b"), I18n::Tr("set_min_target")
+            I18n::Tr("set_tier_b"), I18n::Tr("set_min_target"),
+            I18n::Tr("set_min_map_worth")
         });
         bool routeDirty = false;
         colTiers.Row(I18n::Tr("set_tier_s"));
@@ -155,6 +156,9 @@ public:
         colTiers.Row(I18n::Tr("set_min_target"));
         routeDirty |= ImGui::SliderFloat("##minTarget", &m_settings.MinTargetRuneshapeDiv, 0.01f, 2.0f, "%.2f");
         Tip(I18n::Tr("set_min_target_tip"));
+        colTiers.Row(I18n::Tr("set_min_map_worth"));
+        ImGui::SliderFloat("##minWorth", &m_settings.MinMapWorthDiv, 0.05f, 3.0f, "%.2f");
+        Tip(I18n::Tr("set_min_map_worth_tip"));
         EndCard();
 
         ImGui::Spacing();
@@ -837,6 +841,34 @@ private:
             WriteDebugLog(plan);
         }
 
+        // Map-level Profit Verdict Banner (FARM vs SKIP)
+        {
+            const float potentialDiv = (std::max)(plan.sumValuableRsDiv, plan.maxRuneshapeDiv);
+            const float chaosPerDiv  = m_ninja.ChaosPerDiv(ctx());
+            const float potentialC   = potentialDiv * chaosPerDiv;
+            const bool  worthFarming = (potentialDiv >= m_settings.MinMapWorthDiv) || (plan.totalKarui > 0) || (plan.totalRareCurr >= 2);
+
+            const ImVec4 bgCol = worthFarming
+                ? ImVec4(0.10f, 0.34f, 0.16f, 0.90f)
+                : ImVec4(0.38f, 0.14f, 0.12f, 0.90f);
+            const ImVec4 txtCol = worthFarming
+                ? ImVec4(0.45f, 0.98f, 0.55f, 1.0f)
+                : ImVec4(1.00f, 0.55f, 0.35f, 1.0f);
+
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, bgCol);
+            ImGui::BeginChild("##verdict", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() + 10.0f), true);
+            const std::string vText = worthFarming
+                ? I18n::TrF("verdict_farm", { { "div", FormatFloat(potentialDiv, 2) }, { "chaos", FormatFloat(potentialC, 0) } })
+                : I18n::TrF("verdict_skip", { { "div", FormatFloat(potentialDiv, 2) } });
+            ImGui::TextColored(txtCol, "%s", vText.c_str());
+            if (plan.hasBoss) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.20f, 1.0f), "[%s]", I18n::Tr("verdict_boss"));
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
         // Route preset buttons + ground guide toggles
         auto presetBtn = [&](RoutePreset p, const char* key) {
             const bool active = (m_settings.ActivePreset == p);
@@ -1368,6 +1400,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.2.2",
+    "1.2.3",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

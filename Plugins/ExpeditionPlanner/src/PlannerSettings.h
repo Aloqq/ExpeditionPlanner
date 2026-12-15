@@ -29,6 +29,7 @@ struct PlannerSettings {
     float TierADiv              = 0.25f;
     float TierBDiv              = 0.05f;
     float MinTargetRuneshapeDiv = 0.20f; // below this = "trash", build chain by chests/currency
+    float MinMapWorthDiv        = 0.30f; // map-level profit verdict threshold (FARM vs SKIP)
 
     // Separate profiles for Grand Expedition (with Runeshapes) and Normal Expedition
     bool  AutoCalcParams   = true;
@@ -77,6 +78,7 @@ struct PlannerSettings {
         out << "  \"TierADiv\": " << TierADiv << ",\n";
         out << "  \"TierBDiv\": " << TierBDiv << ",\n";
         out << "  \"MinTargetRuneshapeDiv\": " << MinTargetRuneshapeDiv << ",\n";
+        out << "  \"MinMapWorthDiv\": " << MinMapWorthDiv << ",\n";
         out << "  \"AutoCalcParams\": " << (AutoCalcParams ? "true" : "false") << ",\n";
         out << "  \"GrandMaxCharges\": " << GrandProfile.MaxCharges << ",\n";
         out << "  \"GrandMaxStepDist\": " << GrandProfile.MaxStepDist << ",\n";
@@ -138,6 +140,7 @@ struct PlannerSettings {
         getFloat("TierADiv", TierADiv);
         getFloat("TierBDiv", TierBDiv);
         getFloat("MinTargetRuneshapeDiv", MinTargetRuneshapeDiv);
+        getFloat("MinMapWorthDiv", MinMapWorthDiv);
 
         getBool("AutoCalcParams", AutoCalcParams);
         getInt("GrandMaxCharges", GrandProfile.MaxCharges);
