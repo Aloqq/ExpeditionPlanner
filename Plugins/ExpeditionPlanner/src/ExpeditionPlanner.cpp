@@ -17,13 +17,16 @@
 #include "ExpeditionRouter.h"
 #include "NinjaPricerClient.h"
 #include "PlannerSettings.h"
+#include "RuneshapeLabel.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace I18n = PluginSDK::I18n;
@@ -45,6 +48,8 @@ public:
 
     void OnDisable() override {
         m_walkable.Reset();
+        m_rsWindowAddr = 0;
+        m_rsListAddr   = 0;
         if (m_sleepingScanActive) {
             ctx()->Overlay.SetEntityScanFlags(0);
             m_sleepingScanActive = false;
@@ -224,6 +229,8 @@ public:
         Check(I18n::Tr("set_draw_radii"), "drawRadii", &m_settings.DrawBlastRadii);
         Check(I18n::Tr("set_draw_targets"), "drawTargets", &m_settings.DrawTargetMarkers);
         Check(I18n::Tr("set_draw_rs_labels"), "drawRsLabels", &m_settings.DrawRuneshapeLabels);
+        Check(I18n::Tr("set_rs_panel_hl"), "rsPanelHl", &m_settings.HighlightRuneshapePanel,
+              I18n::Tr("set_rs_panel_hl_tip"));
 
         const LabelColumn colVis({ I18n::Tr("set_alpha"), I18n::Tr("set_hotkey") });
         colVis.Row(I18n::Tr("set_alpha"));
@@ -303,6 +310,9 @@ public:
             if (m_settings.DrawRouteInWorld) {
                 DrawWorldOverlay(bg, plan);
             }
+            if (m_settings.HighlightRuneshapePanel) {
+                DrawRuneshapePanelPrices(bg);
+            }
         }
 
         if (m_settings.ShowOverlayWindow) {
@@ -326,6 +336,221 @@ private:
     uint64_t m_lastLoggedVersion  = 0;
     size_t   m_lastLoggedBombs    = 0;
     bool     m_showDiagEntities   = false;
+
+    // In-game "Runeshape Combinations" UI panel overlay cache
+    uintptr_t m_rsWindowAddr = 0;
+    uintptr_t m_rsListAddr   = 0;
+    uint64_t  m_rsAreaCounter = 0;
+    std::chrono::steady_clock::time_point m_lastRsDiscover{};
+    std::chrono::steady_clock::time_point m_lastRsTexts{};
+    uint64_t  m_rsTextsLang = 0;
+    std::vector<std::string> m_rsTitles;
+    std::vector<std::string> m_rsTemplates;
+
+    void RefreshRsTexts() {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t langRev = ctx()->Lang.GameLanguage().revision;
+        if (!m_rsTitles.empty() && langRev == m_rsTextsLang &&
+            (now - m_lastRsTexts) < std::chrono::seconds(2)) return;
+        m_lastRsTexts = now;
+        m_rsTextsLang = langRev;
+        const std::string title = ctx()->Lang.GameString(std::string(NinjaRuneshape::kTitleId).c_str());
+        const std::string label = ctx()->Lang.GameString(std::string(NinjaRuneshape::kLabelId).c_str());
+        m_rsTitles    = NinjaRuneshape::Candidates(title, NinjaRuneshape::kEnglishTitle);
+        m_rsTemplates = NinjaRuneshape::Candidates(label, NinjaRuneshape::kEnglishTemplate);
+    }
+
+    uintptr_t GetRsRowLabel(uintptr_t row) const {
+        if (!row) return 0;
+        for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
+            if (c && !ctx()->Ui.GetStringId(c).empty()) return c;
+        }
+        return 0;
+    }
+
+    bool RsRowHasSymbol(uintptr_t row) const {
+        if (!row) return false;
+        for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
+            if (!c) continue;
+            const auto e = ctx()->Ui.Read(c);
+            if (e.Valid && e.UnscaledWidth >= 30.0f && e.UnscaledWidth <= 80.0f &&
+                e.UnscaledHeight >= 30.0f && e.UnscaledHeight <= 80.0f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uintptr_t FindRuneshapeList() {
+        if (m_rsListAddr) {
+            for (uintptr_t row : ctx()->Ui.GetChildren(m_rsListAddr)) {
+                if (GetRsRowLabel(row)) return m_rsListAddr;
+            }
+            m_rsListAddr   = 0;
+            m_rsWindowAddr = 0;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if ((now - m_lastRsDiscover) < std::chrono::milliseconds(700)) return 0;
+        m_lastRsDiscover = now;
+
+        const uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
+        if (!hudRoot) return 0;
+        const uintptr_t urs = ctx()->Ui.Read(hudRoot).ParentAddress;
+        if (!urs) return 0;
+
+        RefreshRsTexts();
+
+        // Bounded visible-only BFS for the panel title
+        uintptr_t titleAddr = 0;
+        {
+            std::vector<uintptr_t> q{ urs };
+            std::unordered_set<uintptr_t> seen;
+            for (size_t head = 0; head < q.size() && seen.size() < 35000; ++head) {
+                const uintptr_t node = q[head];
+                if (!node || !seen.insert(node).second) continue;
+                const std::string id = ctx()->Ui.GetStringId(node);
+                if (!id.empty() && NinjaRuneshape::TitleMatches(id, m_rsTitles)) {
+                    titleAddr = node;
+                    break;
+                }
+                if (node == urs || ctx()->Ui.IsVisible(node)) {
+                    for (uintptr_t c : ctx()->Ui.GetChildren(node)) {
+                        if (c) q.push_back(c);
+                    }
+                }
+            }
+        }
+        if (!titleAddr) return 0;
+
+        uintptr_t window = titleAddr;
+        for (int i = 0; i < 16; ++i) {
+            const uintptr_t p = ctx()->Ui.Read(window).ParentAddress;
+            if (p == urs || p == 0) break;
+            window = p;
+        }
+
+        uintptr_t anyLabel = 0;
+        {
+            std::vector<uintptr_t> q{ window };
+            std::unordered_set<uintptr_t> seen;
+            for (size_t head = 0; head < q.size() && seen.size() < 8000; ++head) {
+                const uintptr_t node = q[head];
+                if (!node || !seen.insert(node).second) continue;
+                const std::string id = ctx()->Ui.GetStringId(node);
+                if (!id.empty()) {
+                    int qty = 0;
+                    std::string name;
+                    if (NinjaRuneshape::ParseReward(id, m_rsTitles, m_rsTemplates, qty, name) &&
+                        RsRowHasSymbol(ctx()->Ui.Read(node).ParentAddress)) {
+                        anyLabel = node;
+                        break;
+                    }
+                }
+                for (uintptr_t c : ctx()->Ui.GetChildren(node)) {
+                    if (c) q.push_back(c);
+                }
+            }
+        }
+        if (!anyLabel) return 0;
+        const uintptr_t row  = ctx()->Ui.Read(anyLabel).ParentAddress;
+        const uintptr_t list = row ? ctx()->Ui.Read(row).ParentAddress : 0;
+        if (!list) return 0;
+        m_rsWindowAddr = window;
+        m_rsListAddr   = list;
+        return list;
+    }
+
+    void DrawRuneshapePanelPrices(ImDrawList* dl) {
+        if (m_analyzer.CurrentAreaCounter() != m_rsAreaCounter) {
+            m_rsAreaCounter = m_analyzer.CurrentAreaCounter();
+            m_rsWindowAddr  = 0;
+            m_rsListAddr    = 0;
+        }
+        const uintptr_t listAddr = FindRuneshapeList();
+        if (!listAddr || !m_rsWindowAddr || !ctx()->Ui.IsVisible(m_rsWindowAddr)) return;
+
+        struct RowItem {
+            float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+            float totalDiv   = 0.0f;
+            float totalChaos = 0.0f;
+            bool  priced     = false;
+        };
+        std::vector<RowItem> rows;
+        int bestIdx = -1;
+        float bestDiv = 0.0f;
+
+        RefreshRsTexts();
+        const float chaosPerDiv = m_ninja.ChaosPerDiv(ctx());
+
+        for (uintptr_t row : ctx()->Ui.GetChildren(listAddr)) {
+            if (!row || !ctx()->Ui.IsVisible(row)) continue;
+            const uintptr_t lbl = GetRsRowLabel(row);
+            if (!lbl) continue;
+            const std::string text = ctx()->Ui.GetStringId(lbl);
+            int qty = 0;
+            std::string name;
+            if (!NinjaRuneshape::ParseReward(text, m_rsTitles, m_rsTemplates, qty, name)) continue;
+
+            float rx = 0.0f, ry = 0.0f, rw = 0.0f, rh = 0.0f;
+            if (!ctx()->Ui.ComputeScreenRect(row, rx, ry, rw, rh) || rw <= 10.0f || rh <= 5.0f) continue;
+
+            RowItem item;
+            item.x = rx; item.y = ry; item.w = rw; item.h = rh;
+            const auto lk = m_ninja.Lookup(name, ctx());
+            if (lk.found) {
+                item.priced     = true;
+                item.totalDiv   = lk.unitDiv * static_cast<float>(qty);
+                item.totalChaos = (lk.unitChaos > 0.0f)
+                    ? (lk.unitChaos * static_cast<float>(qty))
+                    : (item.totalDiv * chaosPerDiv);
+                if (item.totalDiv > bestDiv) {
+                    bestDiv = item.totalDiv;
+                    bestIdx = static_cast<int>(rows.size());
+                }
+            }
+            rows.push_back(std::move(item));
+        }
+
+        if (rows.empty()) return;
+
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            const auto& r = rows[i];
+            const bool isBest = (i == bestIdx && bestDiv > 0.0f);
+
+            // Highlight the best recipe row directly on the in-game panel
+            if (isBest) {
+                dl->AddRect(
+                    ImVec2(r.x - 2.0f, r.y - 2.0f),
+                    ImVec2(r.x + r.w + 2.0f, r.y + r.h + 2.0f),
+                    IM_COL32(75, 240, 115, 245), 4.0f, 0, 2.5f);
+            }
+
+            char pbuf[48];
+            if (r.priced) {
+                if (r.totalDiv >= 0.10f) {
+                    std::snprintf(pbuf, sizeof(pbuf), "%.2f div (%.0fc)", r.totalDiv, r.totalChaos);
+                } else {
+                    std::snprintf(pbuf, sizeof(pbuf), "%.1f c (%.3fd)", r.totalChaos, r.totalDiv);
+                }
+            } else {
+                std::snprintf(pbuf, sizeof(pbuf), "?");
+            }
+
+            const std::string tag = isBest ? (std::string("BEST  ") + pbuf) : std::string(pbuf);
+            const ImVec2 tsz = ImGui::CalcTextSize(tag.c_str());
+            const float bx = r.x + r.w + 8.0f;
+            const float by = r.y + (r.h - tsz.y) * 0.5f - 3.0f;
+            const ImVec2 bmin(bx, by);
+            const ImVec2 bmax(bx + tsz.x + 12.0f, by + tsz.y + 6.0f);
+
+            dl->AddRectFilled(bmin, bmax, isBest ? IM_COL32(20, 65, 30, 235) : IM_COL32(18, 18, 24, 220), 4.0f);
+            dl->AddRect(bmin, bmax, isBest ? IM_COL32(75, 240, 115, 255) : IM_COL32(110, 110, 130, 200), 4.0f, 0, isBest ? 1.8f : 1.0f);
+            dl->AddText(ImVec2(bx + 6.0f, by + 3.0f),
+                        isBest ? IM_COL32(120, 255, 150, 255) : (r.priced ? IM_COL32(255, 225, 120, 255) : IM_COL32(150, 150, 150, 220)),
+                        tag.c_str());
+        }
+    }
 
     void WriteDebugLog(const ExpRouter::PlanResult& plan) {
         const std::string text = ExpRouter::FormatDebugLog(plan, m_settings);
@@ -961,6 +1186,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.1.5",
+    "1.2.0",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

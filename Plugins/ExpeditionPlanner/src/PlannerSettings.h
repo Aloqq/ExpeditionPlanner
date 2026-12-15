@@ -59,9 +59,10 @@ struct PlannerSettings {
     bool  StepByStepGround     = true;
     bool  DrawBlastRadii       = false;
     bool  ShowPlacementDebug   = false;
-    bool  DrawTargetMarkers    = true;
-    bool  DrawRuneshapeLabels  = true;
-    int   ToggleHotkeyVk       = 0;
+    bool  DrawTargetMarkers       = true;
+    bool  DrawRuneshapeLabels     = true;
+    bool  HighlightRuneshapePanel = true;
+    int   ToggleHotkeyVk          = 0;
 
     void Save(const std::filesystem::path& dir) const {
         const std::filesystem::path p = dir / "config" / "settings.json";
@@ -104,6 +105,7 @@ struct PlannerSettings {
         out << "  \"DrawBlastRadii\": " << (DrawBlastRadii ? "true" : "false") << ",\n";
         out << "  \"DrawTargetMarkers\": " << (DrawTargetMarkers ? "true" : "false") << ",\n";
         out << "  \"DrawRuneshapeLabels\": " << (DrawRuneshapeLabels ? "true" : "false") << ",\n";
+        out << "  \"HighlightRuneshapePanel\": " << (HighlightRuneshapePanel ? "true" : "false") << ",\n";
         out << "  \"ToggleHotkeyVk\": " << ToggleHotkeyVk << "\n";
         out << "}\n";
     }
@@ -170,6 +172,7 @@ struct PlannerSettings {
         getBool("DrawBlastRadii", DrawBlastRadii);
         getBool("DrawTargetMarkers", DrawTargetMarkers);
         getBool("DrawRuneshapeLabels", DrawRuneshapeLabels);
+        getBool("HighlightRuneshapePanel", HighlightRuneshapePanel);
         getInt("ToggleHotkeyVk", ToggleHotkeyVk);
     }
 };

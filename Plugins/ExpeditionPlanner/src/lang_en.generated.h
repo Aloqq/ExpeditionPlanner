@@ -55,6 +55,8 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "set_ninja_loading", "Loading prices from poe.ninja..." },
     { "set_ninja_ok", "League: {league} | Items: {count} | 1 div = {chaos} c" },
     { "set_ninja_title", "poe.ninja Price Check" },
+    { "set_rs_panel_hl", "Highlight best recipe & prices in Runeshape window" },
+    { "set_rs_panel_hl_tip", "Shows poe.ninja prices and highlights the best choice directly on the in-game Runeshape Combinations panel." },
     { "set_show_win", "Show planner window" },
     { "set_step_by_step", "Step-by-step on ground (show next charge only)" },
     { "set_step_by_step_tip", "Shows only the next explosive placement on the ground and advances automatically as you place bombs." },

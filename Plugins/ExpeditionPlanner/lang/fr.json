@@ -31,6 +31,8 @@
   "set_g_radius": "Grand: radius",
   "set_g_step": "Grand: range",
   "set_hotkey": "Window hotkey",
+  "set_rs_panel_hl": "Highlight best recipe & prices in Runeshape window",
+  "set_rs_panel_hl_tip": "Shows poe.ninja prices and highlights the best choice directly on the in-game Runeshape Combinations panel.",
   "set_hotkey_tip": "Press a key to toggle the planner window.",
   "set_include_sleeping": "Scan sleeping entities (full map)",
   "set_include_sleeping_tip": "Allows seeing the entire expedition immediately upon entering the map.",
