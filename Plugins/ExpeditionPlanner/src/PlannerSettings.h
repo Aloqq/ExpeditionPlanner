@@ -47,7 +47,7 @@ struct PlannerSettings {
     float OverlayOpacity       = 0.90f;
     bool  DrawRouteOnLargeMap  = true;
     bool  DrawRouteInWorld     = true;
-    bool  DrawBlastRadii       = true;
+    bool  DrawBlastRadii       = false;
     bool  DrawTargetMarkers    = true;
     bool  DrawRuneshapeLabels  = true;
     int   ToggleHotkeyVk       = 0;

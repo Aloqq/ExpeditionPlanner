@@ -741,13 +741,6 @@ private:
             const bool ok = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ,
                                                         curScreen.x, curScreen.y);
 
-            if (m_settings.DrawBlastRadii) {
-                const ImU32 ringCol = (node.index == 1)
-                    ? IM_COL32(70, 235, 110, 150)
-                    : (node.hitsValuableRuneshape ? IM_COL32(255, 200, 45, 160) : IM_COL32(245, 185, 55, 110));
-                drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
-                                 plan.effective.blastR, IM_COL32(245, 200, 60, 14), ringCol);
-            }
             drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
                              8.0f, IM_COL32(245, 200, 60, 45), IM_COL32(255, 255, 255, 200));
 
@@ -784,6 +777,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.2",
+    "1.0.3",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
