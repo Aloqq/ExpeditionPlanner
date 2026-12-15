@@ -506,12 +506,12 @@ public:
                 continue;
             }
 
-            // 1.5 Track placed explosives (for step-by-step ground guidance)
+            // 1.5 Track placed explosives (exclude wire/fuse segments and placement indicator)
             if (e.EntityType != PluginSDK::EntityType::Monster &&
                 e.EntityType != PluginSDK::EntityType::Player &&
-                pathLower.find("explosive") != std::string::npos &&
-                pathLower.find("indicator") == std::string::npos &&
-                pathLower.find("detonator") == std::string::npos) {
+                pathLower.find("expeditionexplosive") != std::string::npos &&
+                pathLower.find("fuse") == std::string::npos &&
+                pathLower.find("indicator") == std::string::npos) {
                 m_placedBombs[e.Id] = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
                 continue;
             }
@@ -625,11 +625,23 @@ public:
             ++m_planVersion;
         }
         m_lastPlan.placedBombs.clear();
+        std::vector<PlacedBomb> rawBombs;
+        rawBombs.reserve(m_placedBombs.size());
         for (const auto& [id, pb] : m_placedBombs) {
-            m_lastPlan.placedBombs.push_back(pb);
+            rawBombs.push_back(pb);
         }
-        std::sort(m_lastPlan.placedBombs.begin(), m_lastPlan.placedBombs.end(),
+        std::sort(rawBombs.begin(), rawBombs.end(),
                   [](const PlacedBomb& a, const PlacedBomb& b) { return a.entityId < b.entityId; });
+        for (const auto& pb : rawBombs) {
+            bool dup = false;
+            for (const auto& ex : m_lastPlan.placedBombs) {
+                if (Dist2D(pb.gridX, pb.gridY, ex.gridX, ex.gridY) < 6.0f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) m_lastPlan.placedBombs.push_back(pb);
+        }
         return m_lastPlan;
     }
 
@@ -903,16 +915,28 @@ private:
         std::vector<WeightedObj> objs;
         std::vector<int> valuableRsIndices;
 
+        bool anyValuableRs = false;
+        for (const auto& rs : res.runeshapes) {
+            if (rs.hasCoords && !rs.completed && rs.isValuable) {
+                anyValuableRs = true;
+                break;
+            }
+        }
+        int fallbackRsPicked = 0;
         for (int i = 0; i < static_cast<int>(res.runeshapes.size()); ++i) {
             const auto& rs = res.runeshapes[i];
             if (!rs.hasCoords || rs.completed) continue;
-            const bool forceRsOnly = (s.ActivePreset == RoutePreset::RuneshapeOnly);
-            if (!rs.isValuable && !forceRsOnly) continue;
+            bool includeRs = rs.isValuable;
+            if (!includeRs && s.ActivePreset == RoutePreset::RuneshapeOnly && !anyValuableRs && fallbackRsPicked < 2) {
+                includeRs = true;
+                ++fallbackRsPicked;
+            }
+            if (!includeRs) continue;
             WeightedObj wo;
             wo.x = rs.gridX;
             wo.y = rs.gridY;
             wo.z = rs.terrainZ;
-            wo.weight = (std::max)(forceRsOnly ? 50.0f : 200.0f, rs.bestDiv * s.RuneshapeDivWeight);
+            wo.weight = (std::max)(200.0f, rs.bestDiv * s.RuneshapeDivWeight);
             wo.runeshapeIdx = i;
             objs.push_back(wo);
             valuableRsIndices.push_back(static_cast<int>(objs.size()) - 1);
