@@ -1,0 +1,746 @@
+// ExpeditionPlanner — POEFixer v6 plugin
+// - Live PoE 2 price check from poe.ninja (with poe2scout fallback)
+// - Tiered Runeshape overview on map entry (S / A / B / Trash)
+// - Custom explosive chain planner: routes to profitable Runeshapes (e.g. 1.3 div)
+//   picking up red/currency chests on the way, or builds a pure currency/chest chain
+//   when all Runeshapes are trash.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../../../POEFixer/plugin_sdk/PluginSDK.h"
+#include "../../../POEFixer/imgui/imgui.h"
+#include "../../../POEFixer/imgui/IconsFontAwesome6.h"
+#include "../../../POEFixer/plugin_sdk/PluginUi.h"
+
+#include "ExpeditionRouter.h"
+#include "NinjaPricerClient.h"
+#include "PlannerSettings.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+class ExpeditionPlannerPlugin : public PluginSDK::Plugin {
+public:
+    const char* GetName() const override { return "ExpeditionPlanner"; }
+    bool        WantsOverlay() const override { return true; }
+
+    void OnEnable(bool /*isGameAttached*/) override {
+        if (ctx()->ImGuiContext) {
+            ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        }
+        m_settings.Load(DirectoryPath());
+        m_ninja.StartOrRefresh(m_settings.League);
+        m_analyzer.InvalidateRoute();
+        ctx()->Log.Info("ExpeditionPlanner enabled");
+    }
+
+    void OnDisable() override {
+        if (m_sleepingScanActive) {
+            ctx()->Overlay.SetEntityScanFlags(0);
+            m_sleepingScanActive = false;
+        }
+        if (m_wantsInputActive) {
+            ctx()->Overlay.SetWantsOverlayInput(false);
+            m_wantsInputActive = false;
+        }
+        m_ninja.Stop();
+        ctx()->Log.Info("ExpeditionPlanner disabled");
+    }
+
+    void SaveSettings() override {
+        m_settings.Save(DirectoryPath());
+    }
+
+    void DrawSettings() override {
+        if (ctx()->ImGuiContext) {
+            ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        }
+
+        using namespace PluginUi;
+
+        // 1. poe.ninja Card
+        BeginCard("##ninja");
+        Heading(ICON_FA_COINS, "poe.ninja Прайс-чек", "Загружает цены напрямую с poe.ninja (PoE 2 Exchange API).");
+        const auto st = m_ninja.GetStatus();
+        {
+            std::string statusLine = st.loading
+                ? "Загрузка цен с poe.ninja..."
+                : (st.loaded
+                    ? ("Лига: " + st.league + " | Предметов: " + std::to_string(st.itemCount) +
+                       " | 1 div = " + FormatFloat(st.chaosPerDiv, 1) + " c")
+                    : ("Ошибка загрузки: " + (st.lastError.empty() ? "нет данных" : st.lastError)));
+            StatusPill(st.loaded ? "OK" : (st.loading ? "..." : "ERR"),
+                       st.loaded ? IM_COL32(64, 217, 102, 255)
+                                 : (st.loading ? IM_COL32(242, 191, 64, 255)
+                                               : IM_COL32(242, 76, 76, 255)));
+            ImGui::SameLine();
+            ImGui::TextUnformatted(statusLine.c_str());
+        }
+
+        std::vector<std::string> leagueOptions;
+        leagueOptions.push_back("Auto");
+        for (const auto& l : st.availableLeagues) {
+            leagueOptions.push_back(l);
+        }
+        int curLeagueIdx = 0;
+        for (int i = 0; i < static_cast<int>(leagueOptions.size()); ++i) {
+            if (leagueOptions[i] == m_settings.League) {
+                curLeagueIdx = i;
+                break;
+            }
+        }
+        std::vector<const char*> leaguePtrs;
+        leaguePtrs.reserve(leagueOptions.size());
+        for (const auto& s : leagueOptions) leaguePtrs.push_back(s.c_str());
+
+        const LabelColumn colNinja({ "Лига poe.ninja" });
+        colNinja.Row("Лига poe.ninja");
+        if (ImGui::Combo("##league", &curLeagueIdx, leaguePtrs.data(), static_cast<int>(leaguePtrs.size()))) {
+            m_settings.League = leagueOptions[curLeagueIdx];
+            m_ninja.StartOrRefresh(m_settings.League);
+            m_analyzer.InvalidateRoute();
+        }
+        ImGui::SameLine();
+        if (SubtleButton("Обновить цены")) {
+            m_ninja.StartOrRefresh(m_settings.League);
+            m_analyzer.InvalidateRoute();
+        }
+        EndCard();
+
+        ImGui::Spacing();
+
+        // 2. Runeshape Tiers Card
+        BeginCard("##tiers");
+        Heading(ICON_FA_LAYER_GROUP, "Тиры Runeshape (в Divine)", "Пороги для сортировки и выбора целей маршрута.");
+        const LabelColumn colTiers({ "S-Tier (>= div)", "A-Tier (>= div)", "B-Tier (>= div)", "Мин. порог цели (div)" });
+        bool routeDirty = false;
+        colTiers.Row("S-Tier (>= div)");
+        routeDirty |= ImGui::SliderFloat("##tierS", &m_settings.TierSDiv, 0.2f, 5.0f, "%.2f");
+        colTiers.Row("A-Tier (>= div)");
+        routeDirty |= ImGui::SliderFloat("##tierA", &m_settings.TierADiv, 0.05f, 2.0f, "%.2f");
+        colTiers.Row("B-Tier (>= div)");
+        routeDirty |= ImGui::SliderFloat("##tierB", &m_settings.TierBDiv, 0.01f, 0.5f, "%.2f");
+        colTiers.Row("Мин. порог цели (div)");
+        routeDirty |= ImGui::SliderFloat("##minTarget", &m_settings.MinTargetRuneshapeDiv, 0.01f, 2.0f, "%.2f");
+        Tip("Всё, что дешевле этого порога, считается мусором: плагин игнорирует такие Runeshape и строит цепь по валюте/сундукам.");
+        EndCard();
+
+        ImGui::Spacing();
+
+        // 3. Explosive Chain Card (Grand vs Normal + Map Mods)
+        BeginCard("##chain");
+        Heading(ICON_FA_BOMB, "Параметры цепи (Grand / Обычная)", "Отдельные профили для Grand и обычной экспедиции + автоучёт модов карты.");
+        const LabelColumn colChain({
+            "Grand: заряды", "Grand: шаг", "Grand: радиус",
+            "Обычная: заряды", "Обычная: шаг", "Обычная: радиус"
+        });
+        colChain.Row("Grand: заряды");
+        routeDirty |= ImGui::SliderInt("##gCharges", &m_settings.GrandProfile.MaxCharges, 1, 25);
+        colChain.Row("Grand: шаг");
+        routeDirty |= ImGui::SliderFloat("##gStep", &m_settings.GrandProfile.MaxStepDist, 50.0f, 220.0f, "%.0f");
+        colChain.Row("Grand: радиус");
+        routeDirty |= ImGui::SliderFloat("##gRad", &m_settings.GrandProfile.ExplosiveRadius, 25.0f, 110.0f, "%.0f");
+
+        ImGui::Separator();
+        colChain.Row("Обычная: заряды");
+        routeDirty |= ImGui::SliderInt("##nCharges", &m_settings.NormalProfile.MaxCharges, 1, 20);
+        colChain.Row("Обычная: шаг");
+        routeDirty |= ImGui::SliderFloat("##nStep", &m_settings.NormalProfile.MaxStepDist, 50.0f, 220.0f, "%.0f");
+        colChain.Row("Обычная: радиус");
+        routeDirty |= ImGui::SliderFloat("##nRad", &m_settings.NormalProfile.ExplosiveRadius, 25.0f, 110.0f, "%.0f");
+
+        routeDirty |= Check("Автоучёт модов карты (радиус / дистанция / бомбы)", "autoMods", &m_settings.AutoApplyMapMods,
+                            "Автоматически масштабирует параметры от модов текущей карты.");
+        Check("Сканировать спящие объекты (вся карта)", "includeSleeping", &m_settings.IncludeSleeping,
+              "Позволяет видеть всю экспедицию сразу при входе на карту.");
+        EndCard();
+
+        ImGui::Spacing();
+
+        // 4. Target Weights Card (Rune, Chests, Strongboxes, Other, Relic + Karui)
+        BeginCard("##weights");
+        Heading(ICON_FA_SCALE_BALANCED, "Веса целей (как в программе)", "Приоритет целей для максимизации суммарного веса цепи.");
+        const LabelColumn colW({
+            "Замурованный (Каруи)", "Редкая валюта", "Ларцы / Уники (Strongbox)",
+            "Валютный сундук", "Реликвии (Relic)", "Прочее (Other)", "Обычный сундук"
+        });
+        colW.Row("Замурованный (Каруи)");
+        routeDirty |= ImGui::SliderFloat("##wKarui", &m_settings.WeightKaruiChest, 0.0f, 350.0f, "%.0f");
+        colW.Row("Редкая валюта");
+        routeDirty |= ImGui::SliderFloat("##wRare", &m_settings.WeightRareCurrency, 0.0f, 350.0f, "%.0f");
+        colW.Row("Ларцы / Уники (Strongbox)");
+        routeDirty |= ImGui::SliderFloat("##wStrong", &m_settings.WeightStrongbox, 0.0f, 350.0f, "%.0f");
+        colW.Row("Валютный сундук");
+        routeDirty |= ImGui::SliderFloat("##wCurr", &m_settings.WeightCurrencyChest, 0.0f, 300.0f, "%.0f");
+        colW.Row("Реликвии (Relic)");
+        routeDirty |= ImGui::SliderFloat("##wRelic", &m_settings.WeightRelic, 0.0f, 200.0f, "%.0f");
+        colW.Row("Прочее (Other)");
+        routeDirty |= ImGui::SliderFloat("##wOtherT", &m_settings.WeightOther, 0.0f, 200.0f, "%.0f");
+        colW.Row("Обычный сундук");
+        routeDirty |= ImGui::SliderFloat("##wOtherC", &m_settings.WeightOtherChest, 0.0f, 100.0f, "%.0f");
+        EndCard();
+
+        ImGui::Spacing();
+
+        // 5. Visuals Card
+        BeginCard("##visuals");
+        Heading(ICON_FA_EYE, "Отрисовка и окно", "Отображение маршрута на карте и окна плагина.");
+        Check("Показывать окно плагина", "showWin", &m_settings.ShowOverlayWindow);
+        Check("Автопоказ при входе в экспедицию", "autoShow", &m_settings.AutoShowOnExpedition);
+        Check("Рисовать цепь на большой карте", "drawMap", &m_settings.DrawRouteOnLargeMap);
+        Check("Рисовать цепь в мире (3D)", "drawWorld", &m_settings.DrawRouteInWorld);
+        Check("Показывать радиусы взрыва", "drawRadii", &m_settings.DrawBlastRadii);
+        Check("Подсвечивать сундуки на карте", "drawTargets", &m_settings.DrawTargetMarkers);
+        Check("Тир-метки Runeshape на карте", "drawRsLabels", &m_settings.DrawRuneshapeLabels);
+
+        const LabelColumn colVis({ "Прозрачность окна", "Хоткей окна" });
+        colVis.Row("Прозрачность окна");
+        ImGui::SliderFloat("##alpha", &m_settings.OverlayOpacity, 0.35f, 1.0f, "%.2f");
+        colVis.Row("Хоткей окна");
+        HotkeyCapture("##hotkey", &m_settings.ToggleHotkeyVk, "Нажмите клавишу для показа/скрытия окна.");
+        EndCard();
+
+        if (routeDirty) {
+            m_analyzer.InvalidateRoute();
+        }
+    }
+
+    void DrawUI() override {
+        if (!ctx()->Game.IsInGame()) {
+            SetSleepingScan(false);
+            SetWantsInput(false);
+            return;
+        }
+        if (ctx()->ImGuiContext) {
+            ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+        }
+
+        // Toggle hotkey (edge-triggered)
+        if (m_settings.ToggleHotkeyVk != 0 && !PluginUi::IsCapturingHotkey()) {
+            const bool down = (GetAsyncKeyState(m_settings.ToggleHotkeyVk) & 0x8000) != 0;
+            if (down && !m_hotkeyWasDown) {
+                m_settings.ShowOverlayWindow = !m_settings.ShowOverlayWindow;
+            }
+            m_hotkeyWasDown = down;
+        }
+
+        const PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot();
+        if (snap.State != PluginSDK::GameState::InGame || snap.IsTown || snap.IsHideout) {
+            SetSleepingScan(false);
+            SetWantsInput(false);
+            return;
+        }
+
+        SetSleepingScan(m_settings.IncludeSleeping);
+
+        const auto& plan = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, false);
+        if (m_analyzer.PlanVersion() != m_lastLoggedVersion) {
+            m_lastLoggedVersion = m_analyzer.PlanVersion();
+            if (plan.hasExpedition) {
+                WriteDebugLog(plan);
+            }
+        }
+        if (!plan.hasExpedition) {
+            SetWantsInput(false);
+            return;
+        }
+
+        // Auto-open on first expedition detection in this area
+        if (m_settings.AutoShowOnExpedition && m_lastAutoShownArea != snap.AreaChangeCounter) {
+            m_lastAutoShownArea = snap.AreaChangeCounter;
+            m_settings.ShowOverlayWindow = true;
+        }
+
+        // Draw map/world overlays
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        if (bg) {
+            if (m_settings.DrawRouteOnLargeMap && snap.LargeMap.IsVisible) {
+                DrawLargeMapOverlay(bg, snap, plan);
+            }
+            if (m_settings.DrawRouteInWorld) {
+                DrawWorldOverlay(bg, plan);
+            }
+        }
+
+        // Draw floating planner window
+        if (m_settings.ShowOverlayWindow) {
+            DrawPlannerWindow(snap, plan);
+        } else {
+            SetWantsInput(false);
+        }
+    }
+
+private:
+    PlannerSettings               m_settings;
+    NinjaPricerClient             m_ninja;
+    ExpRouter::ExpeditionAnalyzer m_analyzer;
+
+    bool     m_sleepingScanActive = false;
+    bool     m_wantsInputActive   = false;
+    bool     m_hotkeyWasDown      = false;
+    uint64_t m_lastAutoShownArea  = 0xFFFFFFFFFFFFFFFFull;
+    uint64_t m_lastLoggedVersion  = 0;
+    bool     m_showDiagEntities   = false;
+    std::string m_lastLogStatus;
+
+    void WriteDebugLog(const ExpRouter::PlanResult& plan) {
+        const std::string text = ExpRouter::FormatDebugLog(plan, m_settings);
+        const std::filesystem::path logPath = DirectoryPath() / "config" / "route_debug.log";
+        std::error_code ec;
+        std::filesystem::create_directories(logPath.parent_path(), ec);
+        std::ofstream out(logPath, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out << text;
+            m_lastLogStatus = "Лог сохранён";
+        }
+        char summary[256];
+        std::snprintf(summary, sizeof(summary),
+                      "ExpeditionPlanner: area=%s det=%d rs=%zu targets=%zu route=%zu mode=%s div=%.2f",
+                      plan.areaName.c_str(),
+                      plan.hasDetonator ? 1 : 0,
+                      plan.runeshapes.size(),
+                      plan.targets.size(),
+                      plan.route.size(),
+                      plan.targetingRuneshape ? "RS+Curr" : "CurrOnly",
+                      plan.totalRouteDiv);
+        ctx()->Log.Info(summary);
+    }
+
+    void SetSleepingScan(bool enable) {
+        if (enable == m_sleepingScanActive) return;
+        m_sleepingScanActive = enable;
+        ctx()->Overlay.SetEntityScanFlags(enable ? PluginSDK::EntityScan::IncludeSleeping : 0);
+    }
+
+    void SetWantsInput(bool enable) {
+        if (enable == m_wantsInputActive) return;
+        m_wantsInputActive = enable;
+        ctx()->Overlay.SetWantsOverlayInput(enable);
+    }
+
+    static std::string FormatFloat(float v, int dec) {
+        char buf[32];
+        if (dec == 2) std::snprintf(buf, sizeof(buf), "%.2f", v);
+        else if (dec == 1) std::snprintf(buf, sizeof(buf), "%.1f", v);
+        else std::snprintf(buf, sizeof(buf), "%.0f", v);
+        return buf;
+    }
+
+    static ImVec4 TierColor(ExpRouter::Tier t) {
+        switch (t) {
+            case ExpRouter::Tier::S:     return ImVec4(1.00f, 0.80f, 0.15f, 1.0f); // Gold
+            case ExpRouter::Tier::A:     return ImVec4(0.85f, 0.35f, 1.00f, 1.0f); // Purple
+            case ExpRouter::Tier::B:     return ImVec4(0.30f, 0.80f, 1.00f, 1.0f); // Cyan
+            default:                     return ImVec4(0.60f, 0.60f, 0.60f, 1.0f); // Gray
+        }
+    }
+
+    static ImU32 TierColorU32(ExpRouter::Tier t, uint8_t alpha = 255) {
+        const ImVec4 c = TierColor(t);
+        return IM_COL32(
+            static_cast<int>(c.x * 255.0f),
+            static_cast<int>(c.y * 255.0f),
+            static_cast<int>(c.z * 255.0f),
+            alpha);
+    }
+
+    void DrawPlannerWindow(const PluginSDK::Snapshot& snap, const ExpRouter::PlanResult& plan) {
+        ImGui::SetNextWindowBgAlpha(m_settings.OverlayOpacity);
+        ImGui::SetNextWindowSize(ImVec2(430.0f, 440.0f), ImGuiCond_FirstUseEver);
+
+        bool open = m_settings.ShowOverlayWindow;
+        const bool visible = ImGui::Begin("Expedition Planner###ExpPlannerWin", &open, ImGuiWindowFlags_NoCollapse);
+        m_settings.ShowOverlayWindow = open;
+
+        // Enable click capture when cursor hovers our window so user can click buttons/overrides
+        const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+        SetWantsInput(hovered);
+
+        if (!visible) {
+            ImGui::End();
+            return;
+        }
+
+        // Top bar: poe.ninja status + quick actions
+        const auto nst = m_ninja.GetStatus();
+        if (nst.loading) {
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "poe.ninja: загрузка...");
+        } else if (nst.loaded) {
+            ImGui::TextColored(ImVec4(0.4f, 0.95f, 0.5f, 1.0f), "poe.ninja: %s (1 div = %.0f c)",
+                               nst.league.c_str(), nst.chaosPerDiv);
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "poe.ninja: оффлайн (фоллбэк)");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Обновить")) {
+            m_ninja.StartOrRefresh(m_settings.League);
+            m_analyzer.InvalidateRoute();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Пересчёт")) {
+            m_analyzer.InvalidateRoute();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Лог")) {
+            WriteDebugLog(plan);
+        }
+
+        // Route mode banner
+        ImGui::Separator();
+        if (plan.targetingRuneshape) {
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f),
+                               "РЕЖИМ: Runeshape + Валюта | Ожидаемо: %.2f div", plan.totalRouteDiv);
+        } else {
+            ImGui::TextColored(ImVec4(0.35f, 0.88f, 1.0f, 1.0f),
+                               "РЕЖИМ: Только валюта/сундуки (Runeshape мусор)");
+        }
+
+        // Active profile & effective stats (after map mods)
+        ImGui::Text("%s | Заряды: %d/%d | Шаг: %.0f | Радиус: %.0f | Детонатор: %s",
+                    plan.effective.isGrand ? "Grand" : "Обычная",
+                    static_cast<int>(plan.route.size()), plan.effective.maxCharges,
+                    plan.effective.maxStep, plan.effective.blastR,
+                    plan.hasDetonator ? "да" : "нет");
+
+        // Chest summary line
+        ImGui::Text("Цепь (вес %.0f): Каруи %d/%d | Редк %d/%d | Боксы %d/%d | Вал %d/%d | Релик %d/%d",
+                    plan.totalRouteScore,
+                    plan.coveredKarui, plan.totalKarui,
+                    plan.coveredRareCurr, plan.totalRareCurr,
+                    plan.coveredStrongbox, plan.totalStrongbox,
+                    plan.coveredCurrChests, plan.totalCurrChests,
+                    plan.coveredRelics, plan.totalRelics);
+
+        ImGui::Separator();
+
+        // Runeshape list sorted by tier & price
+        if (ImGui::BeginChild("##rs_list", ImVec2(0.0f, -28.0f), true)) {
+            if (plan.runeshapes.empty()) {
+                ImGui::TextDisabled("Runeshape-монолиты не обнаружены (обычная экспедиция).");
+            } else {
+                for (const auto& rs : plan.runeshapes) {
+                    ImGui::PushID(static_cast<int>(rs.entityId & 0x7FFFFFFF));
+
+                    const ImVec4 tcol = rs.completed ? ImVec4(0.45f, 0.45f, 0.45f, 1.0f) : TierColor(rs.tier);
+                    const char* tname = ExpRouter::TierName(rs.tier);
+
+                    // Colored tier badge + status
+                    ImGui::TextColored(tcol, "[%s]", tname);
+                    ImGui::SameLine();
+
+                    std::string header = rs.anchorName.empty() ? "Unique" : rs.anchorName;
+                    header += "  ";
+                    if (!rs.bestName.empty()) {
+                        header += std::to_string(rs.bestCount) + "x " + rs.bestName;
+                    } else {
+                        header += "(нет наград)";
+                    }
+
+                    char priceBuf[48];
+                    if (rs.bestDiv >= 0.01f) {
+                        std::snprintf(priceBuf, sizeof(priceBuf), "%.2f div", rs.bestDiv);
+                    } else if (rs.bestChaos > 0.0f) {
+                        std::snprintf(priceBuf, sizeof(priceBuf), "%.1f c", rs.bestChaos);
+                    } else {
+                        std::snprintf(priceBuf, sizeof(priceBuf), "0.00 div");
+                    }
+
+                    if (rs.completed) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.45f);
+
+                    const bool nodeOpen = ImGui::TreeNode("##rs_node", "%s  —  %s", header.c_str(), priceBuf);
+
+                    // Right-side tags: [IN ROUTE] + override toggle
+                    ImGui::SameLine();
+                    if (rs.inRoute) {
+                        ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.45f, 1.0f), "[В ЦЕПИ]");
+                        ImGui::SameLine();
+                    }
+
+                    int ov = 0;
+                    if (auto it = m_analyzer.ManualOverrides.find(rs.entityId); it != m_analyzer.ManualOverrides.end()) {
+                        ov = it->second;
+                    }
+                    const char* ovLabel = (ov > 0) ? "+Цель" : ((ov < 0) ? "Игнор" : "Авто");
+                    if (ImGui::SmallButton(ovLabel)) {
+                        int nextOv = (ov == 0) ? 1 : ((ov > 0) ? -1 : 0);
+                        m_analyzer.ManualOverrides[rs.entityId] = nextOv;
+                        m_analyzer.InvalidateRoute();
+                    }
+
+                    if (nodeOpen) {
+                        ImGui::TextDisabled("Дистанция: %.0f | Лунки: %d", rs.distFromStart, rs.holeCount);
+                        for (const auto& rw : rs.rewards) {
+                            if (rw.priced) {
+                                ImGui::BulletText("%dx %s — %.2f div (%.0f c)%s",
+                                                  rw.count, rw.name.c_str(), rw.totalDiv, rw.totalChaos,
+                                                  rw.fromNinja ? "" : " [scout]");
+                            } else {
+                                ImGui::BulletText("%dx %s — нет цены", rw.count, rw.name.c_str());
+                            }
+                        }
+                        ImGui::TreePop();
+                    }
+
+                    if (rs.completed) ImGui::PopStyleVar();
+                    ImGui::PopID();
+                }
+            }
+
+            // Optional diagnostics block (capped to keep UI frame time < 1 ms)
+            if (m_showDiagEntities) {
+                ImGui::Separator();
+                ImGui::Text("Диагностика целей (%d):", static_cast<int>(plan.targets.size()));
+                const int maxShow = (std::min)(30, static_cast<int>(plan.targets.size()));
+                char diagBuf[320];
+                for (int i = 0; i < maxShow; ++i) {
+                    const auto& tp = plan.targets[i];
+                    std::snprintf(diagBuf, sizeof(diagBuf), "id=%u k=%d (%.0f, %.0f) %s",
+                                  tp.entityId, static_cast<int>(tp.kind),
+                                  tp.gridX, tp.gridY, tp.pathNarrow.c_str());
+                    ImGui::TextUnformatted(diagBuf);
+                }
+                if (static_cast<int>(plan.targets.size()) > maxShow) {
+                    ImGui::TextDisabled("... ещё %d (полный список в route_debug.log)",
+                                        static_cast<int>(plan.targets.size()) - maxShow);
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::Checkbox("Диагностика путей", &m_showDiagEntities);
+        ImGui::End();
+    }
+
+    void DrawLargeMapOverlay(ImDrawList* dl, const PluginSDK::Snapshot& snap, const ExpRouter::PlanResult& plan) {
+        const float playerZ = snap.Player.IsValid ? snap.Player.TerrainHeight : 0.0f;
+
+        auto toMap = [&](float gx, float gy, float gz, ImVec2& out) -> bool {
+            return ctx()->Render.GridToLargeMap(gx, gy, gz - playerZ, out.x, out.y);
+        };
+
+        // Compute screen pixel radius per grid unit at start/player position
+        float pxPerGrid = 1.0f;
+        {
+            ImVec2 p0, px, py;
+            const float rx = snap.Player.IsValid ? snap.Player.GridPositionX : plan.startX;
+            const float ry = snap.Player.IsValid ? snap.Player.GridPositionY : plan.startY;
+            if (toMap(rx, ry, playerZ, p0) &&
+                toMap(rx + 20.0f, ry, playerZ, px) &&
+                toMap(rx, ry + 20.0f, playerZ, py)) {
+                const float d1 = std::hypot(px.x - p0.x, px.y - p0.y) / 20.0f;
+                const float d2 = std::hypot(py.x - p0.x, py.y - p0.y) / 20.0f;
+                pxPerGrid = 0.5f * (d1 + d2);
+            }
+        }
+
+        // 1. Highlight valuable chests & flags (only targets with positive weight)
+        if (m_settings.DrawTargetMarkers) {
+            for (const auto& tp : plan.targets) {
+                if (tp.weight <= 0.0f) continue;
+                ImVec2 pos;
+                if (!toMap(tp.gridX, tp.gridY, tp.terrainZ, pos)) continue;
+
+                ImU32 col = IM_COL32(180, 180, 180, 180);
+                float r = 4.5f;
+                switch (tp.kind) {
+                    case ExpRouter::TargetKind::KaruiChest:
+                        col = IM_COL32(0, 255, 215, 250);
+                        r = 7.0f;
+                        break;
+                    case ExpRouter::TargetKind::RareCurrencyChest:
+                        col = IM_COL32(255, 215, 0, 240);
+                        r = 6.5f;
+                        break;
+                    case ExpRouter::TargetKind::Strongbox:
+                        col = IM_COL32(255, 65, 65, 240);
+                        r = 6.5f;
+                        break;
+                    case ExpRouter::TargetKind::CurrencyChest:
+                        col = IM_COL32(235, 175, 50, 220);
+                        r = 5.5f;
+                        break;
+                    case ExpRouter::TargetKind::Relic:
+                        col = IM_COL32(185, 110, 255, 210);
+                        r = 5.0f;
+                        break;
+                    case ExpRouter::TargetKind::OtherTarget:
+                        col = IM_COL32(90, 200, 255, 210);
+                        r = 5.0f;
+                        break;
+                    default:
+                        break;
+                }
+                dl->AddCircleFilled(pos, r, col);
+                if (tp.inRoute) {
+                    dl->AddCircle(pos, r + 2.5f, IM_COL32(80, 255, 110, 255), 0, 1.8f);
+                }
+            }
+        }
+
+        // 2. Runeshape tier & poe.ninja price badges
+        if (m_settings.DrawRuneshapeLabels) {
+            for (const auto& rs : plan.runeshapes) {
+                if (!rs.hasCoords || rs.completed) continue;
+                ImVec2 pos;
+                if (!toMap(rs.gridX, rs.gridY, rs.terrainZ, pos)) continue;
+
+                const ImU32 tcol = TierColorU32(rs.tier);
+                if (rs.tier == ExpRouter::Tier::Trash && !rs.inRoute) {
+                    dl->AddCircle(pos, 5.5f, TierColorU32(rs.tier, 140), 0, 1.5f);
+                    continue;
+                }
+                dl->AddCircle(pos, 9.0f, tcol, 0, 2.2f);
+
+                char buf[96];
+                if (rs.bestDiv >= 0.01f) {
+                    std::snprintf(buf, sizeof(buf), "[%s] %.2fd %s",
+                                  ExpRouter::TierName(rs.tier), rs.bestDiv, rs.bestName.c_str());
+                } else {
+                    std::snprintf(buf, sizeof(buf), "[%s] %.0fc",
+                                  ExpRouter::TierName(rs.tier), rs.bestChaos);
+                }
+                const ImVec2 tsz = ImGui::CalcTextSize(buf);
+                const ImVec2 boxMin(pos.x + 11.0f, pos.y - tsz.y * 0.5f - 2.0f);
+                const ImVec2 boxMax(boxMin.x + tsz.x + 8.0f, boxMin.y + tsz.y + 4.0f);
+                dl->AddRectFilled(boxMin, boxMax, IM_COL32(15, 15, 20, 210), 3.0f);
+                dl->AddRect(boxMin, boxMax, rs.inRoute ? IM_COL32(80, 255, 110, 255) : tcol, 3.0f, 0, 1.2f);
+                dl->AddText(ImVec2(boxMin.x + 4.0f, boxMin.y + 2.0f), tcol, buf);
+            }
+        }
+
+        // 3. Draw our explosive chain route
+        if (!plan.route.empty()) {
+            ImVec2 prevPos;
+            bool hasPrev = toMap(plan.startX, plan.startY, plan.startZ, prevPos);
+            if (hasPrev) {
+                dl->AddCircleFilled(prevPos, 5.0f, IM_COL32(255, 255, 255, 255));
+                dl->AddCircle(prevPos, 6.5f, IM_COL32(0, 0, 0, 255), 0, 1.5f);
+            }
+
+            const float screenBlastR = plan.effective.blastR * pxPerGrid;
+            for (const auto& node : plan.route) {
+                ImVec2 curPos;
+                if (!toMap(node.gridX, node.gridY, node.terrainZ, curPos)) {
+                    hasPrev = false;
+                    continue;
+                }
+
+                if (hasPrev) {
+                    dl->AddLine(prevPos, curPos, IM_COL32(245, 195, 55, 240), 2.5f);
+                }
+
+                if (m_settings.DrawBlastRadii && screenBlastR > 4.0f) {
+                    dl->AddCircle(curPos, screenBlastR, IM_COL32(245, 200, 60, 75), 32, 1.1f);
+                }
+
+                const ImU32 fillCol = (node.index == 1)
+                    ? IM_COL32(60, 210, 95, 255)
+                    : (node.hitsValuableRuneshape ? IM_COL32(255, 190, 35, 255) : IM_COL32(230, 70, 70, 255));
+                dl->AddCircleFilled(curPos, 10.0f, fillCol);
+                dl->AddCircle(curPos, 10.0f, IM_COL32(255, 255, 255, 255), 0, 1.5f);
+
+                char numBuf[8];
+                std::snprintf(numBuf, sizeof(numBuf), "%d", node.index);
+                const ImVec2 nsz = ImGui::CalcTextSize(numBuf);
+                dl->AddText(ImVec2(curPos.x - nsz.x * 0.5f, curPos.y - nsz.y * 0.5f),
+                            IM_COL32(255, 255, 255, 255), numBuf);
+
+                prevPos = curPos;
+                hasPrev = true;
+            }
+        }
+    }
+
+    void DrawWorldOverlay(ImDrawList* dl, const ExpRouter::PlanResult& plan) {
+        if (plan.route.empty()) return;
+        const float conv = ctx()->Terrain.GetWorldToGridConvertor();
+        if (conv <= 0.0f) return;
+
+        auto drawGroundCircle = [&](float gx, float gy, float gz, float radiusGrid, ImU32 fillCol, ImU32 strokeCol) {
+            constexpr int kSegs = 28;
+            ImVec2 pts[kSegs];
+            int validCount = 0;
+            for (int i = 0; i < kSegs; ++i) {
+                const float ang = (6.2831853f * static_cast<float>(i)) / static_cast<float>(kSegs);
+                const float wx = (gx + std::cos(ang) * radiusGrid) * conv;
+                const float wy = (gy + std::sin(ang) * radiusGrid) * conv;
+                ImVec2 sp;
+                if (ctx()->Render.WorldToScreen(wx, wy, gz, sp.x, sp.y)) {
+                    pts[validCount++] = sp;
+                }
+            }
+            if (validCount >= 3) {
+                if ((fillCol >> 24) > 0) {
+                    dl->AddConvexPolyFilled(pts, validCount, fillCol);
+                }
+                dl->AddPolyline(pts, validCount, strokeCol, ImDrawFlags_Closed, 1.8f);
+            }
+        };
+
+        // Start marker (Detonator)
+        ImVec2 prevScreen;
+        bool hasPrev = ctx()->Render.WorldToScreen(plan.startX * conv, plan.startY * conv, plan.startZ,
+                                                   prevScreen.x, prevScreen.y);
+        if (hasPrev) {
+            dl->AddCircleFilled(prevScreen, 6.0f, IM_COL32(255, 255, 255, 230));
+            dl->AddCircle(prevScreen, 7.5f, IM_COL32(0, 0, 0, 230), 0, 1.5f);
+        }
+
+        for (const auto& node : plan.route) {
+            ImVec2 curScreen;
+            const bool ok = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ,
+                                                        curScreen.x, curScreen.y);
+
+            // Ground blast radius + small placement ring
+            if (m_settings.DrawBlastRadii) {
+                const ImU32 ringCol = (node.index == 1)
+                    ? IM_COL32(70, 235, 110, 150)
+                    : (node.hitsValuableRuneshape ? IM_COL32(255, 200, 45, 160) : IM_COL32(245, 185, 55, 110));
+                drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+                                 plan.effective.blastR, IM_COL32(245, 200, 60, 14), ringCol);
+            }
+            drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
+                             8.0f, IM_COL32(245, 200, 60, 45), IM_COL32(255, 255, 255, 200));
+
+            if (ok) {
+                if (hasPrev) {
+                    dl->AddLine(prevScreen, curScreen, IM_COL32(245, 195, 55, 230), 2.8f);
+                }
+                const ImU32 fillCol = (node.index == 1)
+                    ? IM_COL32(60, 210, 95, 245)
+                    : (node.hitsValuableRuneshape ? IM_COL32(255, 190, 35, 245) : IM_COL32(230, 70, 70, 245));
+                dl->AddCircleFilled(curScreen, 13.0f, fillCol);
+                dl->AddCircle(curScreen, 13.0f, IM_COL32(255, 255, 255, 255), 0, 2.0f);
+
+                char numBuf[8];
+                std::snprintf(numBuf, sizeof(numBuf), "%d", node.index);
+                const ImVec2 nsz = ImGui::CalcTextSize(numBuf);
+                dl->AddText(ImVec2(curScreen.x - nsz.x * 0.5f, curScreen.y - nsz.y * 0.5f),
+                            IM_COL32(255, 255, 255, 255), numBuf);
+            }
+            prevScreen = curScreen;
+            hasPrev = ok;
+        }
+    }
+};
+
+extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() {
+    return new ExpeditionPlannerPlugin();
+}
+
+extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
+    delete p;
+}
+
+POEFIXER_PLUGIN_INFO(
+    "ExpeditionPlanner",
+    "Expedition Planner",
+    "1.0.0",
+    "Aloq",
+    "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
