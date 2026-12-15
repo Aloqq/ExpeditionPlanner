@@ -277,8 +277,10 @@ public:
         }
 
         const auto& plan = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, walkView, false);
-        if (m_analyzer.PlanVersion() != m_lastLoggedVersion) {
+        if (m_analyzer.PlanVersion() != m_lastLoggedVersion ||
+            plan.placedBombs.size() != m_lastLoggedBombs) {
             m_lastLoggedVersion = m_analyzer.PlanVersion();
+            m_lastLoggedBombs   = plan.placedBombs.size();
             if (plan.hasExpedition) {
                 WriteDebugLog(plan);
             }
@@ -322,6 +324,7 @@ private:
     bool     m_manualChainOpen    = false;
     uint64_t m_lastAutoShownArea  = 0xFFFFFFFFFFFFFFFFull;
     uint64_t m_lastLoggedVersion  = 0;
+    size_t   m_lastLoggedBombs    = 0;
     bool     m_showDiagEntities   = false;
 
     void WriteDebugLog(const ExpRouter::PlanResult& plan) {
@@ -590,6 +593,8 @@ private:
         ImGui::EndChild();
 
         ImGui::Checkbox(I18n::TrId("diag_paths"), &m_showDiagEntities);
+        ImGui::SameLine();
+        ImGui::Checkbox(I18n::TrId("win_place_debug"), &m_settings.ShowPlacementDebug);
         ImGui::End();
     }
 
@@ -767,6 +772,52 @@ private:
             }
         };
 
+        auto drawPlacementDebug = [&]() {
+            if (!m_settings.ShowPlacementDebug) return;
+            ExpRouter::WalkGridView wv;
+            if (m_walkable.Valid()) {
+                wv.data      = m_walkable.Data();
+                wv.w         = m_walkable.Width();
+                wv.h         = m_walkable.Height();
+                wv.sizeBytes = m_walkable.SizeBytes();
+            }
+            for (size_t i = 0; i < plan.placedBombs.size(); ++i) {
+                const auto& pb = plan.placedBombs[i];
+                const float z = groundZAt(pb.gridX, pb.gridY, pb.terrainZ);
+                ImVec2 sp;
+                if (!ctx()->Render.WorldToScreen(pb.gridX * conv, pb.gridY * conv, z, sp.x, sp.y)) continue;
+                const float dStart = ExpRouter::Dist2D(plan.startX, plan.startY, pb.gridX, pb.gridY);
+                const float dPrev  = (i == 0) ? dStart : ExpRouter::Dist2D(plan.placedBombs[i - 1].gridX, plan.placedBombs[i - 1].gridY, pb.gridX, pb.gridY);
+                dl->AddCircle(sp, 9.0f, IM_COL32(80, 200, 255, 255), 0, 2.0f);
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "B%zu (%.0f,%.0f) dDet=%.0f dPrev=%.0f",
+                              i + 1, pb.gridX, pb.gridY, dStart, dPrev);
+                PluginUi::TextOutlined(dl, ImVec2(sp.x + 12.0f, sp.y - 8.0f),
+                                       IM_COL32(120, 225, 255, 255), buf);
+            }
+            if (plan.hasIndicator) {
+                const auto& ind = plan.indicator;
+                const float z = groundZAt(ind.gridX, ind.gridY, ind.terrainZ);
+                ImVec2 sp;
+                if (ctx()->Render.WorldToScreen(ind.gridX * conv, ind.gridY * conv, z, sp.x, sp.y)) {
+                    const float dStart = ExpRouter::Dist2D(plan.startX, plan.startY, ind.gridX, ind.gridY);
+                    const float dPrev  = plan.placedBombs.empty()
+                        ? dStart
+                        : ExpRouter::Dist2D(plan.placedBombs.back().gridX, plan.placedBombs.back().gridY, ind.gridX, ind.gridY);
+                    const bool safe = wv.IsSafePlacement(static_cast<int>(std::lround(ind.gridX)),
+                                                         static_cast<int>(std::lround(ind.gridY)));
+                    const ImU32 col = safe ? IM_COL32(120, 255, 140, 255) : IM_COL32(255, 95, 95, 255);
+                    dl->AddCircle(sp, 11.0f, col, 0, 2.0f);
+                    char buf[112];
+                    std::snprintf(buf, sizeof(buf), "Cursor (%.0f,%.0f) dDet=%.0f dPrev=%.0f %s",
+                                  ind.gridX, ind.gridY, dStart, dPrev, safe ? "OK" : "BLOCKED");
+                    PluginUi::TextOutlined(dl, ImVec2(sp.x + 14.0f, sp.y + 8.0f), col, buf);
+                }
+            }
+        };
+
+        drawPlacementDebug();
+
         if (m_settings.StepByStepGround) {
             const size_t placed = plan.placedBombs.size();
             if (placed >= plan.route.size()) return; // all planned charges are already placed
@@ -914,6 +965,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.1.0",
+    "1.1.1",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

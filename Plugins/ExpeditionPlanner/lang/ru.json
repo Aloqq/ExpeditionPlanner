@@ -80,6 +80,7 @@
   "set_step_by_step_tip": "Показывает на земле только следующую точку установки и переключается дальше по мере установки бомб.",
   "set_w_waystone": "Waystone / Карты",
   "win_ground_guide": "На земле",
+  "win_place_debug": "Дебаг постановки",
   "win_step_mode": "По стадиям",
   "win_stats": "{mode} | Заряды: {used}/{max} (пост: {placed}) | Шаг: {step} | Радиус: {rad} | Детонатор: {det}"
 }

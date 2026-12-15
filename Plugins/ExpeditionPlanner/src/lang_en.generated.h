@@ -84,6 +84,7 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "win_ninja_loading", "poe.ninja: loading..." },
     { "win_ninja_offline", "poe.ninja: offline (fallback)" },
     { "win_ninja_ok", "poe.ninja: {league} (1 div = {chaos} c)" },
+    { "win_place_debug", "Placement debug" },
     { "win_profile_grand", "Grand" },
     { "win_profile_normal", "Normal" },
     { "win_stats", "{mode} | Charges: {used}/{max} (placed: {placed}) | Range: {step} | Radius: {rad} | Detonator: {det}" },

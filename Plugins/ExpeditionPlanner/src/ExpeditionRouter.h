@@ -187,6 +187,8 @@ struct PlanResult {
     std::vector<TargetPoint>   targets;
     std::vector<RouteNode>     route;
     std::vector<PlacedBomb>    placedBombs;
+    bool                       hasIndicator = false;
+    PlacedBomb                 indicator{};
     std::vector<DiagEntity>    diagEntities;
     std::vector<AreaModInfo>   areaMods;
 };
@@ -299,6 +301,21 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
             << " [" << nd.note << "]\n";
     }
 
+    out << "\n-- Placed Bombs (" << plan.placedBombs.size() << ") --\n";
+    for (size_t i = 0; i < plan.placedBombs.size(); ++i) {
+        const auto& pb = plan.placedBombs[i];
+        const float dStart = Dist2D(plan.startX, plan.startY, pb.gridX, pb.gridY);
+        const float dPrev = (i == 0) ? dStart : Dist2D(plan.placedBombs[i - 1].gridX, plan.placedBombs[i - 1].gridY, pb.gridX, pb.gridY);
+        out << "  #" << (i + 1) << " id=" << pb.entityId
+            << " pos=(" << pb.gridX << ", " << pb.gridY << ")"
+            << " distStart=" << dStart << " distPrev=" << dPrev << "\n";
+    }
+    if (plan.hasIndicator) {
+        const float dStart = Dist2D(plan.startX, plan.startY, plan.indicator.gridX, plan.indicator.gridY);
+        out << "  [Indicator] pos=(" << plan.indicator.gridX << ", " << plan.indicator.gridY
+            << ") distStart=" << dStart << "\n";
+    }
+
     out << "\n-- Raw Expedition-Related Entities (" << plan.diagEntities.size() << ") --\n";
     for (const auto& de : plan.diagEntities) {
         out << "  id=" << de.id
@@ -339,18 +356,28 @@ struct WalkGridView {
         return IsWalkable(static_cast<int>(std::lround(gx)), static_cast<int>(std::lround(gy)));
     }
 
-    // Snap a coordinate to the nearest walkable cell within maxRadius cells.
+    bool IsSafePlacement(int gx, int gy) const {
+        if (!Valid()) return true;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (!IsWalkable(gx + dx, gy + dy)) return false;
+            }
+        }
+        return true;
+    }
+
+    // Snap a coordinate to the nearest safe walkable cell (with 2-cell clearance) within maxRadius cells.
     bool SnapWalkable(float& gx, float& gy, int maxRadius = 14) const {
         if (!Valid()) return true;
         const int cx = static_cast<int>(std::lround(gx));
         const int cy = static_cast<int>(std::lround(gy));
-        if (IsWalkable(cx, cy)) return true;
+        if (IsSafePlacement(cx, cy)) return true;
 
         for (int r = 1; r <= maxRadius; ++r) {
             for (int dy = -r; dy <= r; ++dy) {
                 for (int dx = -r; dx <= r; ++dx) {
                     if (std::abs(dx) != r && std::abs(dy) != r) continue;
-                    if (IsWalkable(cx + dx, cy + dy)) {
+                    if (IsSafePlacement(cx + dx, cy + dy)) {
                         gx = static_cast<float>(cx + dx);
                         gy = static_cast<float>(cy + dy);
                         return true;
@@ -361,7 +388,8 @@ struct WalkGridView {
         return false;
     }
 
-    // Line-of-sight check across the walkable grid: rejects paths crossing walls/tents/cliffs.
+    // Line-of-sight check across the walkable grid: allows fuse wire to cross small props/tables,
+    // rejects only wide solid walls/cliffs (>= ~16 grid units thick).
     bool HasClearPath(float x1, float y1, float x2, float y2) const {
         if (!Valid()) return true;
         const float dist = std::hypot(x2 - x1, y2 - y1);
@@ -374,7 +402,7 @@ struct WalkGridView {
             const float py = y1 + (y2 - y1) * t;
             if (!IsWalkableF(px, py)) {
                 ++blockedRun;
-                if (blockedRun >= 4) return false; // >= ~8 grid units of solid obstacle
+                if (blockedRun >= 8) return false; // >= ~16 grid units of solid wall/cliff
             } else {
                 blockedRun = 0;
             }
@@ -417,8 +445,9 @@ public:
             ResetArea(snap.AreaChangeCounter);
         }
 
-        // Rebuild live placed bombs every frame so Undo / removal is detected immediately
+        // Rebuild live placed bombs & placement indicator every frame
         m_placedBombs.clear();
+        m_hasIndicator = false;
         bool entityChanged = false;
         for (const auto& e : snap.Entities) {
             if (!e.IsValid) continue;
@@ -506,7 +535,14 @@ public:
                 continue;
             }
 
-            // 1.5 Track placed explosives (exclude wire/fuse segments and placement indicator)
+            // 1.5 Track placement indicator & placed explosives
+            if (e.EntityType != PluginSDK::EntityType::Monster &&
+                e.EntityType != PluginSDK::EntityType::Player &&
+                pathLower.find("expeditionplacementindicator") != std::string::npos) {
+                m_hasIndicator = true;
+                m_indicator = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                continue;
+            }
             if (e.EntityType != PluginSDK::EntityType::Monster &&
                 e.EntityType != PluginSDK::EntityType::Player &&
                 pathLower.find("expeditionexplosive") != std::string::npos &&
@@ -642,6 +678,8 @@ public:
             }
             if (!dup) m_lastPlan.placedBombs.push_back(pb);
         }
+        m_lastPlan.hasIndicator = m_hasIndicator;
+        m_lastPlan.indicator    = m_indicator;
         return m_lastPlan;
     }
 
@@ -662,6 +700,8 @@ private:
     std::unordered_map<uint32_t, std::string> m_animatedCache;
     std::unordered_map<uint32_t, std::string> m_baseNameCache;
     std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
+    bool                                      m_hasIndicator = false;
+    PlacedBomb                                m_indicator{};
 
     size_t     m_lastRuneshapeCount = 0;
     int        m_lastNinjaItemCount = -1;
@@ -692,8 +732,8 @@ private:
         ep.isGrand = isGrand;
         if (s.AutoCalcParams) {
             ep.maxCharges = isGrand ? 15 : 5;
-            ep.maxStep    = 85.0f;
-            ep.blastR     = 38.0f;
+            ep.maxStep    = 95.0f;
+            ep.blastR     = 35.0f;
         } else {
             const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
             ep.maxCharges = std::clamp(prof.MaxCharges, 1, 25);
