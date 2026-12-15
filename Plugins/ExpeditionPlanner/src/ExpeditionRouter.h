@@ -447,8 +447,9 @@ public:
             ResetArea(snap.AreaChangeCounter);
         }
 
-        // Rebuild live placed bombs & placement indicator every frame
-        m_placedBombs.clear();
+        // Track placed bombs seen this frame; remove bombs that were near the player (<= 220 grid)
+        // and disappeared (Undo), while keeping far-away bombs that simply left the awake bubble.
+        std::unordered_map<uint32_t, PlacedBomb> frameBombs;
         m_hasIndicator = false;
         bool entityChanged = false;
         for (const auto& e : snap.Entities) {
@@ -552,7 +553,9 @@ public:
                 pathLower.find("expeditionexplosive") != std::string::npos &&
                 pathLower.find("fuse") == std::string::npos &&
                 pathLower.find("indicator") == std::string::npos) {
-                m_placedBombs[e.Id] = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                PlacedBomb pb{ e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                frameBombs[e.Id] = pb;
+                m_placedBombs[e.Id] = pb;
                 continue;
             }
 
@@ -651,6 +654,20 @@ public:
             }
         }
 
+        // Prune undone bombs: if a previously seen bomb is within 220 grid units of the player
+        // (inside the awake bubble) and is no longer in frameBombs, it was undone or removed.
+        if (snap.Player.IsValid) {
+            for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
+                if (frameBombs.find(it->first) == frameBombs.end() &&
+                    Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
+                           it->second.gridX, it->second.gridY) <= 220.0f) {
+                    it = m_placedBombs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         // Deduplicate live placed bombs
         std::vector<PlacedBomb> liveBombs;
         {
@@ -745,7 +762,7 @@ private:
         ep.isGrand = isGrand;
         if (s.AutoCalcParams) {
             ep.maxCharges = isGrand ? 15 : 5;
-            ep.maxStep    = 95.0f;
+            ep.maxStep    = 106.0f;
             ep.blastR     = 35.0f;
         } else {
             const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
@@ -1289,7 +1306,7 @@ private:
         // Phase 2: Beam Search for remaining charges (maximize total weight)
         const int remCharges = remainingCharges - static_cast<int>(rawSteps.size());
         if (remCharges > 0) {
-            constexpr size_t kBeamWidth = 36;
+            constexpr size_t kBeamWidth = 48;
             std::vector<BeamState> beam(1);
             beam[0].x = curX;
             beam[0].y = curY;

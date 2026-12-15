@@ -16,7 +16,7 @@ enum class RoutePreset : int {
 
 struct ExpeditionModeProfile {
     int   MaxCharges      = 15;
-    float MaxStepDist     = 95.0f;
+    float MaxStepDist     = 106.0f;
     float ExplosiveRadius = 35.0f;
 };
 
@@ -32,8 +32,8 @@ struct PlannerSettings {
 
     // Separate profiles for Grand Expedition (with Runeshapes) and Normal Expedition
     bool  AutoCalcParams   = true;
-    ExpeditionModeProfile GrandProfile  { 15, 95.0f, 35.0f };
-    ExpeditionModeProfile NormalProfile { 5,  95.0f, 35.0f };
+    ExpeditionModeProfile GrandProfile  { 15, 106.0f, 35.0f };
+    ExpeditionModeProfile NormalProfile { 5,  106.0f, 35.0f };
     bool  AutoApplyMapMods = true;
     bool  IncludeSleeping  = true;
 
