@@ -631,10 +631,16 @@ private:
                                                   std::vector<AreaModInfo>& outMods) {
         EffectiveParams ep;
         ep.isGrand = isGrand;
-        const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
-        ep.maxCharges = std::clamp(prof.MaxCharges, 1, 25);
-        ep.maxStep    = (std::max)(20.0f, prof.MaxStepDist);
-        ep.blastR     = (std::max)(10.0f, prof.ExplosiveRadius);
+        if (s.AutoCalcParams) {
+            ep.maxCharges = isGrand ? 15 : 5;
+            ep.maxStep    = 150.0f;
+            ep.blastR     = 85.0f;
+        } else {
+            const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
+            ep.maxCharges = std::clamp(prof.MaxCharges, 1, 25);
+            ep.maxStep    = (std::max)(20.0f, prof.MaxStepDist);
+            ep.blastR     = (std::max)(10.0f, prof.ExplosiveRadius);
+        }
 
         outMods.clear();
         if (ctx) {

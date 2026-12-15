@@ -25,8 +25,9 @@ struct PlannerSettings {
     float MinTargetRuneshapeDiv = 0.20f; // below this = "trash", build chain by chests/currency
 
     // Separate profiles for Grand Expedition (with Runeshapes) and Normal Expedition
-    ExpeditionModeProfile GrandProfile  { 15, 140.0f, 75.0f };
-    ExpeditionModeProfile NormalProfile { 5,  140.0f, 75.0f };
+    bool  AutoCalcParams   = true;
+    ExpeditionModeProfile GrandProfile  { 15, 150.0f, 85.0f };
+    ExpeditionModeProfile NormalProfile { 5,  150.0f, 85.0f };
     bool  AutoApplyMapMods = true;
     bool  IncludeSleeping  = true;
 
@@ -64,6 +65,7 @@ struct PlannerSettings {
         out << "  \"TierADiv\": " << TierADiv << ",\n";
         out << "  \"TierBDiv\": " << TierBDiv << ",\n";
         out << "  \"MinTargetRuneshapeDiv\": " << MinTargetRuneshapeDiv << ",\n";
+        out << "  \"AutoCalcParams\": " << (AutoCalcParams ? "true" : "false") << ",\n";
         out << "  \"GrandMaxCharges\": " << GrandProfile.MaxCharges << ",\n";
         out << "  \"GrandMaxStepDist\": " << GrandProfile.MaxStepDist << ",\n";
         out << "  \"GrandExplosiveRadius\": " << GrandProfile.ExplosiveRadius << ",\n";
@@ -121,6 +123,7 @@ struct PlannerSettings {
         getFloat("TierBDiv", TierBDiv);
         getFloat("MinTargetRuneshapeDiv", MinTargetRuneshapeDiv);
 
+        getBool("AutoCalcParams", AutoCalcParams);
         getInt("GrandMaxCharges", GrandProfile.MaxCharges);
         getFloat("GrandMaxStepDist", GrandProfile.MaxStepDist);
         getFloat("GrandExplosiveRadius", GrandProfile.ExplosiveRadius);
