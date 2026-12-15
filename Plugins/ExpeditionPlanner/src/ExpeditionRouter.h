@@ -189,6 +189,7 @@ struct PlanResult {
     std::vector<PlacedBomb>    placedBombs;
     bool                       hasIndicator = false;
     PlacedBomb                 indicator{};
+    bool                       indicatorFail = false;
     std::vector<DiagEntity>    diagEntities;
     std::vector<AreaModInfo>   areaMods;
 };
@@ -313,7 +314,7 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
     if (plan.hasIndicator) {
         const float dStart = Dist2D(plan.startX, plan.startY, plan.indicator.gridX, plan.indicator.gridY);
         out << "  [Indicator] pos=(" << plan.indicator.gridX << ", " << plan.indicator.gridY
-            << ") distStart=" << dStart << "\n";
+            << ") distStart=" << dStart << " fail=" << (plan.indicatorFail ? 1 : 0) << "\n";
     }
 
     out << "\n-- Raw Expedition-Related Entities (" << plan.diagEntities.size() << ") --\n";
@@ -358,8 +359,9 @@ struct WalkGridView {
 
     bool IsSafePlacement(int gx, int gy) const {
         if (!Valid()) return true;
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (dx * dx + dy * dy > 10) continue;
                 if (!IsWalkable(gx + dx, gy + dy)) return false;
             }
         }
@@ -539,8 +541,10 @@ public:
             if (e.EntityType != PluginSDK::EntityType::Monster &&
                 e.EntityType != PluginSDK::EntityType::Player &&
                 pathLower.find("expeditionplacementindicator") != std::string::npos) {
-                m_hasIndicator = true;
-                m_indicator = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                m_hasIndicator  = true;
+                m_indicator     = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                // Animated.Path contains marker_fail.ao when the game blocks placement at cursor
+                m_indicatorFail = (animLower.find("fail") != std::string::npos);
                 continue;
             }
             if (e.EntityType != PluginSDK::EntityType::Monster &&
@@ -647,39 +651,46 @@ public:
             }
         }
 
+        // Deduplicate live placed bombs
+        std::vector<PlacedBomb> liveBombs;
+        {
+            std::vector<PlacedBomb> rawBombs;
+            rawBombs.reserve(m_placedBombs.size());
+            for (const auto& [id, pb] : m_placedBombs) rawBombs.push_back(pb);
+            std::sort(rawBombs.begin(), rawBombs.end(),
+                      [](const PlacedBomb& a, const PlacedBomb& b) { return a.entityId < b.entityId; });
+            for (const auto& pb : rawBombs) {
+                bool dup = false;
+                for (const auto& ex : liveBombs) {
+                    if (Dist2D(pb.gridX, pb.gridY, ex.gridX, ex.gridY) < 6.0f) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) liveBombs.push_back(pb);
+            }
+        }
+
         const std::vector<PluginSDK::Runeshape> rawRuneshapes = ctx->Runeshape.Runeshapes();
         const int ninjaItems = ninja.GetStatus().itemCount;
-        if (entityChanged || forceRecompute || m_dirty ||
+        const bool bombsChanged = (liveBombs.size() != m_lastBombCount);
+        if (entityChanged || forceRecompute || m_dirty || bombsChanged ||
             rawRuneshapes.size() != m_lastRuneshapeCount ||
             ninjaItems != m_lastNinjaItemCount ||
             (walkGrid.Valid() && !m_hadWalkGrid)) {
             m_hadWalkGrid = walkGrid.Valid();
             m_lastRuneshapeCount = rawRuneshapes.size();
             m_lastNinjaItemCount = ninjaItems;
-            RebuildPlan(snap, ctx, rawRuneshapes, ninja, settings, walkGrid);
+            m_lastBombCount      = liveBombs.size();
+            m_lastPlan.placedBombs = liveBombs;
+            RebuildPlan(snap, ctx, rawRuneshapes, liveBombs, ninja, settings, walkGrid);
             m_dirty = false;
             ++m_planVersion;
         }
-        m_lastPlan.placedBombs.clear();
-        std::vector<PlacedBomb> rawBombs;
-        rawBombs.reserve(m_placedBombs.size());
-        for (const auto& [id, pb] : m_placedBombs) {
-            rawBombs.push_back(pb);
-        }
-        std::sort(rawBombs.begin(), rawBombs.end(),
-                  [](const PlacedBomb& a, const PlacedBomb& b) { return a.entityId < b.entityId; });
-        for (const auto& pb : rawBombs) {
-            bool dup = false;
-            for (const auto& ex : m_lastPlan.placedBombs) {
-                if (Dist2D(pb.gridX, pb.gridY, ex.gridX, ex.gridY) < 6.0f) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) m_lastPlan.placedBombs.push_back(pb);
-        }
-        m_lastPlan.hasIndicator = m_hasIndicator;
-        m_lastPlan.indicator    = m_indicator;
+        m_lastPlan.placedBombs   = std::move(liveBombs);
+        m_lastPlan.hasIndicator  = m_hasIndicator;
+        m_lastPlan.indicator     = m_indicator;
+        m_lastPlan.indicatorFail = m_indicatorFail;
         return m_lastPlan;
     }
 
@@ -700,10 +711,12 @@ private:
     std::unordered_map<uint32_t, std::string> m_animatedCache;
     std::unordered_map<uint32_t, std::string> m_baseNameCache;
     std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
-    bool                                      m_hasIndicator = false;
+    bool                                      m_hasIndicator  = false;
     PlacedBomb                                m_indicator{};
+    bool                                      m_indicatorFail = false;
 
     size_t     m_lastRuneshapeCount = 0;
+    size_t     m_lastBombCount      = 0;
     int        m_lastNinjaItemCount = -1;
     bool       m_hadWalkGrid = false;
     bool       m_dirty = true;
@@ -788,6 +801,7 @@ private:
     void RebuildPlan(const PluginSDK::Snapshot& snap,
                      const PluginSDK::Context* ctx,
                      const std::vector<PluginSDK::Runeshape>& rawRuneshapes,
+                     const std::vector<PlacedBomb>& liveBombs,
                      const NinjaPricerClient& ninja,
                      const PlannerSettings& s,
                      const WalkGridView& walkGrid) {
@@ -795,6 +809,7 @@ private:
         res.areaName      = snap.CurrentAreaName;
         res.areaCounter   = snap.AreaChangeCounter;
         res.hasDetonator  = m_detonatorFound;
+        res.placedBombs   = liveBombs;
         res.hasExpedition = m_detonatorFound || !rawRuneshapes.empty() || !m_cachedTargets.empty();
         if (!res.hasExpedition) {
             m_lastPlan = std::move(res);
@@ -1051,11 +1066,29 @@ private:
             }
         }
 
-        // Deduplicate candidates and snap to walkable cells (never place charges inside walls/tents)
+        // Deduplicate candidates, snap to safe walkable cells (3-cell clearance),
+        // and avoid placing directly on top of Detonator / Runeshape pillars.
         std::vector<Candidate> uniqueCands;
         uniqueCands.reserve(candidates.size());
         for (auto c : candidates) {
             if (!walkGrid.SnapWalkable(c.x, c.y, 12)) continue;
+            if (res.hasDetonator && Dist2D(c.x, c.y, res.startX, res.startY) < 6.0f) continue;
+            bool tooCloseToPillar = false;
+            for (const auto& rs : res.runeshapes) {
+                if (rs.hasCoords && Dist2D(c.x, c.y, rs.gridX, rs.gridY) < 5.0f) {
+                    // Nudge 7 units away toward start so it still covers rs within blastR
+                    const float d = Dist2D(res.startX, res.startY, rs.gridX, rs.gridY);
+                    if (d > 1.0f) {
+                        c.x = rs.gridX + (res.startX - rs.gridX) * (7.0f / d);
+                        c.y = rs.gridY + (res.startY - rs.gridY) * (7.0f / d);
+                        if (!walkGrid.SnapWalkable(c.x, c.y, 8)) tooCloseToPillar = true;
+                    } else {
+                        tooCloseToPillar = true;
+                    }
+                    break;
+                }
+            }
+            if (tooCloseToPillar) continue;
             bool dup = false;
             for (const auto& u : uniqueCands) {
                 if (Dist2D(c.x, c.y, u.x, u.y) < 4.0f) {
@@ -1074,10 +1107,33 @@ private:
         };
         std::vector<RawStep> rawSteps;
 
+        // Dynamic re-routing: start remaining chain from the last manually placed bomb,
+        // and mark everything already within blastR of any placed bomb as already covered!
+        const int alreadyPlaced = static_cast<int>(res.placedBombs.size());
+        const int remainingCharges = (std::max)(0, maxCharges - alreadyPlaced);
+
         float curX = res.startX;
         float curY = res.startY;
         float curZ = res.startZ;
-        walkGrid.SnapWalkable(curX, curY, 10);
+        if (!res.placedBombs.empty()) {
+            const auto& lastBomb = res.placedBombs.back();
+            curX = lastBomb.gridX;
+            curY = lastBomb.gridY;
+            curZ = lastBomb.terrainZ;
+            for (const auto& pb : res.placedBombs) {
+                for (size_t k = 0; k < nObj; ++k) {
+                    if (!covered[k] && Dist2D(pb.gridX, pb.gridY, objs[k].x, objs[k].y) <= blastR) {
+                        covered[k] = true;
+                        if (objs[k].runeshapeIdx >= 0) res.runeshapes[objs[k].runeshapeIdx].inRoute = true;
+                        else if (objs[k].targetIdx >= 0) res.targets[objs[k].targetIdx].inRoute = true;
+                    }
+                }
+            }
+        } else {
+            walkGrid.SnapWalkable(curX, curY, 10);
+        }
+
+        if (remainingCharges <= 0) return;
 
         // Try direct step or angled detour steps around obstacles toward (gx, gy)
         auto findNavigableStepToward = [&](float sx, float sy, float sz,
@@ -1126,7 +1182,7 @@ private:
         // Phase 1: Reachable-constrained Beam Search to every valuable Runeshape
         for (int rsObjIdx : valuableRsIndices) {
             if (covered[rsObjIdx]) continue;
-            const int remBudget = maxCharges - static_cast<int>(rawSteps.size());
+            const int remBudget = remainingCharges - static_cast<int>(rawSteps.size());
             if (remBudget <= 0) break;
 
             const auto& goal = objs[rsObjIdx];
@@ -1231,7 +1287,7 @@ private:
         }
 
         // Phase 2: Beam Search for remaining charges (maximize total weight)
-        const int remCharges = maxCharges - static_cast<int>(rawSteps.size());
+        const int remCharges = remainingCharges - static_cast<int>(rawSteps.size());
         if (remCharges > 0) {
             constexpr size_t kBeamWidth = 36;
             std::vector<BeamState> beam(1);
@@ -1361,8 +1417,8 @@ private:
 
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i + 1 < rawSteps.size(); ++i) {
-                const float prevX = (i == 0) ? res.startX : rawSteps[i - 1].x;
-                const float prevY = (i == 0) ? res.startY : rawSteps[i - 1].y;
+                const float prevX = (i == 0) ? curX : rawSteps[i - 1].x;
+                const float prevY = (i == 0) ? curY : rawSteps[i - 1].y;
                 const float nextX = rawSteps[i + 1].x;
                 const float nextY = rawSteps[i + 1].y;
                 const float origX = rawSteps[i].x;
@@ -1413,8 +1469,8 @@ private:
 
         // Remove redundant empty steps if prev -> next is already directly reachable
         for (size_t i = 0; i < rawSteps.size(); ) {
-            const float prevX = (i == 0) ? res.startX : rawSteps[i - 1].x;
-            const float prevY = (i == 0) ? res.startY : rawSteps[i - 1].y;
+            const float prevX = (i == 0) ? curX : rawSteps[i - 1].x;
+            const float prevY = (i == 0) ? curY : rawSteps[i - 1].y;
             bool emptyCover = true;
             for (size_t k = 0; k < nObj; ++k) {
                 if (Dist2D(rawSteps[i].x, rawSteps[i].y, objs[k].x, objs[k].y) <= blastR) {
@@ -1441,13 +1497,13 @@ private:
             ++i;
         }
 
-        // Materialize final RouteNodes & coverage stats
-        std::fill(covered.begin(), covered.end(), false);
-        float prevX = res.startX;
-        float prevY = res.startY;
+        // Materialize final RouteNodes & coverage stats (numbered after alreadyPlaced)
+        std::vector<bool> finalCov = covered;
+        float prevX = curX;
+        float prevY = curY;
         for (size_t i = 0; i < rawSteps.size(); ++i) {
             RouteNode node;
-            node.index    = static_cast<int>(i) + 1;
+            node.index    = alreadyPlaced + static_cast<int>(i) + 1;
             node.gridX    = rawSteps[i].x;
             node.gridY    = rawSteps[i].y;
             node.terrainZ = rawSteps[i].z;
@@ -1455,9 +1511,9 @@ private:
             node.note     = rawSteps[i].note;
 
             for (size_t k = 0; k < nObj; ++k) {
-                if (covered[k]) continue;
+                if (finalCov[k]) continue;
                 if (Dist2D(node.gridX, node.gridY, objs[k].x, objs[k].y) <= blastR) {
-                    covered[k] = true;
+                    finalCov[k] = true;
                     node.stepScore += objs[k].weight;
                     ++node.coveredCount;
                     if (objs[k].runeshapeIdx >= 0) {

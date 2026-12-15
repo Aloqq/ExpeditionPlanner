@@ -697,8 +697,11 @@ private:
         }
 
         if (!plan.route.empty()) {
+            const float lineStartX = plan.placedBombs.empty() ? plan.startX : plan.placedBombs.back().gridX;
+            const float lineStartY = plan.placedBombs.empty() ? plan.startY : plan.placedBombs.back().gridY;
+            const float lineStartZ = plan.placedBombs.empty() ? plan.startZ : plan.placedBombs.back().terrainZ;
             ImVec2 prevPos;
-            bool hasPrev = toMap(plan.startX, plan.startY, plan.startZ, prevPos);
+            bool hasPrev = toMap(lineStartX, lineStartY, lineStartZ, prevPos);
             if (hasPrev) {
                 dl->AddCircleFilled(prevPos, 5.0f, IM_COL32(255, 255, 255, 255));
                 dl->AddCircle(prevPos, 6.5f, IM_COL32(0, 0, 0, 255), 0, 1.5f);
@@ -804,13 +807,15 @@ private:
                     const float dPrev  = plan.placedBombs.empty()
                         ? dStart
                         : ExpRouter::Dist2D(plan.placedBombs.back().gridX, plan.placedBombs.back().gridY, ind.gridX, ind.gridY);
-                    const bool safe = wv.IsSafePlacement(static_cast<int>(std::lround(ind.gridX)),
-                                                         static_cast<int>(std::lround(ind.gridY)));
+                    const bool safe = !plan.indicatorFail &&
+                        wv.IsSafePlacement(static_cast<int>(std::lround(ind.gridX)),
+                                           static_cast<int>(std::lround(ind.gridY)));
                     const ImU32 col = safe ? IM_COL32(120, 255, 140, 255) : IM_COL32(255, 95, 95, 255);
                     dl->AddCircle(sp, 11.0f, col, 0, 2.0f);
-                    char buf[112];
+                    char buf[128];
                     std::snprintf(buf, sizeof(buf), "Cursor (%.0f,%.0f) dDet=%.0f dPrev=%.0f %s",
-                                  ind.gridX, ind.gridY, dStart, dPrev, safe ? "OK" : "BLOCKED");
+                                  ind.gridX, ind.gridY, dStart, dPrev,
+                                  plan.indicatorFail ? "GAME:FAIL" : (safe ? "GAME:OK" : "WALL"));
                     PluginUi::TextOutlined(dl, ImVec2(sp.x + 14.0f, sp.y + 8.0f), col, buf);
                 }
             }
@@ -819,24 +824,15 @@ private:
         drawPlacementDebug();
 
         if (m_settings.StepByStepGround) {
-            const size_t placed = plan.placedBombs.size();
-            if (placed >= plan.route.size()) return; // all planned charges are already placed
+            if (plan.route.empty()) return;
 
-            const auto& node = plan.route[placed];
+            const auto& node = plan.route[0];
             float fromX = plan.startX, fromY = plan.startY, fromZ = plan.startZ;
-            if (placed > 0) {
-                // Prefer the actual last placed bomb nearest to the previous planned step
-                const auto& prevNode = plan.route[placed - 1];
-                float bestD = 1e9f;
-                for (const auto& pb : plan.placedBombs) {
-                    const float d = ExpRouter::Dist2D(pb.gridX, pb.gridY, prevNode.gridX, prevNode.gridY);
-                    if (d < bestD) {
-                        bestD = d;
-                        fromX = pb.gridX;
-                        fromY = pb.gridY;
-                        fromZ = pb.terrainZ;
-                    }
-                }
+            if (!plan.placedBombs.empty()) {
+                const auto& lastBomb = plan.placedBombs.back();
+                fromX = lastBomb.gridX;
+                fromY = lastBomb.gridY;
+                fromZ = lastBomb.terrainZ;
             }
 
             const float nodeZ = groundZAt(node.gridX, node.gridY, node.terrainZ);
@@ -965,6 +961,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.1.1",
+    "1.1.2",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
