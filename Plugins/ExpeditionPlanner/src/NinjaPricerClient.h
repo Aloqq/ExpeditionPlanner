@@ -134,6 +134,20 @@ public:
         return 0.0f;
     }
 
+    float ExaltPerDiv(const PluginSDK::Context* ctx) const {
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (m_exaltPerDiv > 0.0f) return m_exaltPerDiv;
+        }
+        if (ctx) {
+            const auto r = ctx->Prices.GetRates();
+            if (r.divineInChaos > 0.0f && r.exaltedInChaos > 0.0f) {
+                return r.divineInChaos / r.exaltedInChaos;
+            }
+        }
+        return 0.0f;
+    }
+
 private:
     static std::string NormalizeKey(const std::string& s) {
         std::string out;

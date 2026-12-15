@@ -473,6 +473,7 @@ private:
         struct RowItem {
             float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
             float totalDiv   = 0.0f;
+            float totalEx    = 0.0f;
             float totalChaos = 0.0f;
             bool  priced     = false;
         };
@@ -482,6 +483,7 @@ private:
 
         RefreshRsTexts();
         const float chaosPerDiv = m_ninja.ChaosPerDiv(ctx());
+        const float exaltPerDiv = m_ninja.ExaltPerDiv(ctx());
 
         for (uintptr_t row : ctx()->Ui.GetChildren(listAddr)) {
             if (!row || !ctx()->Ui.IsVisible(row)) continue;
@@ -504,6 +506,7 @@ private:
                 item.totalChaos = (lk.unitChaos > 0.0f)
                     ? (lk.unitChaos * static_cast<float>(qty))
                     : (item.totalDiv * chaosPerDiv);
+                item.totalEx    = (exaltPerDiv > 0.0f) ? (item.totalDiv * exaltPerDiv) : 0.0f;
                 if (item.totalDiv > bestDiv) {
                     bestDiv = item.totalDiv;
                     bestIdx = static_cast<int>(rows.size());
@@ -514,41 +517,99 @@ private:
 
         if (rows.empty()) return;
 
+        // Align all price pills into one clean vertical column to the right of the rows
+        float colX = 0.0f;
+        for (const auto& r : rows) {
+            colX = (std::max)(colX, r.x + r.w + 10.0f);
+        }
+
+        const float lineH = ImGui::GetTextLineHeight();
+        const float pillH = lineH + 10.0f;
+
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& r = rows[i];
             const bool isBest = (i == bestIdx && bestDiv > 0.0f);
 
-            // Highlight the best recipe row directly on the in-game panel
             if (isBest) {
+                // Soft emerald glow + crisp border + left accent bar on the winning row
+                dl->AddRectFilled(
+                    ImVec2(r.x - 1.0f, r.y - 1.0f),
+                    ImVec2(r.x + r.w + 1.0f, r.y + r.h + 1.0f),
+                    IM_COL32(60, 220, 105, 28), 5.0f);
                 dl->AddRect(
-                    ImVec2(r.x - 2.0f, r.y - 2.0f),
-                    ImVec2(r.x + r.w + 2.0f, r.y + r.h + 2.0f),
-                    IM_COL32(75, 240, 115, 245), 4.0f, 0, 2.5f);
+                    ImVec2(r.x - 1.0f, r.y - 1.0f),
+                    ImVec2(r.x + r.w + 1.0f, r.y + r.h + 1.0f),
+                    IM_COL32(80, 240, 120, 235), 5.0f, 0, 2.2f);
+                dl->AddRectFilled(
+                    ImVec2(r.x - 1.0f, r.y + 3.0f),
+                    ImVec2(r.x + 4.0f, r.y + r.h - 3.0f),
+                    IM_COL32(80, 245, 125, 255), 2.0f);
             }
 
-            char pbuf[48];
+            // Build colored segments: [BEST]  [div] / [ex] / [chaos]
+            struct Seg { std::string text; ImU32 col; };
+            std::vector<Seg> segs;
+
             if (r.priced) {
-                if (r.totalDiv >= 0.10f) {
-                    std::snprintf(pbuf, sizeof(pbuf), "%.2f div (%.0fc)", r.totalDiv, r.totalChaos);
-                } else {
-                    std::snprintf(pbuf, sizeof(pbuf), "%.1f c (%.3fd)", r.totalChaos, r.totalDiv);
+                char bDiv[24], bEx[24], bCh[24];
+                if (r.totalDiv >= 0.10f) std::snprintf(bDiv, sizeof(bDiv), "%.2f div", r.totalDiv);
+                else                     std::snprintf(bDiv, sizeof(bDiv), "%.3f div", r.totalDiv);
+
+                if (r.totalEx >= 10.0f)       std::snprintf(bEx, sizeof(bEx), "%.0f ex", r.totalEx);
+                else if (r.totalEx >= 0.1f)   std::snprintf(bEx, sizeof(bEx), "%.1f ex", r.totalEx);
+                else                          std::snprintf(bEx, sizeof(bEx), "%.2f ex", r.totalEx);
+
+                if (r.totalChaos >= 10.0f)    std::snprintf(bCh, sizeof(bCh), "%.0f c", r.totalChaos);
+                else                          std::snprintf(bCh, sizeof(bCh), "%.1f c", r.totalChaos);
+
+                segs.push_back({ bDiv, IM_COL32(250, 205, 95, 255) });   // Divine gold
+                if (r.totalEx > 0.0f) {
+                    segs.push_back({ " / ", IM_COL32(130, 135, 150, 200) });
+                    segs.push_back({ bEx,   IM_COL32(145, 205, 255, 255) }); // Exalted sky blue
+                }
+                if (r.totalChaos > 0.0f) {
+                    segs.push_back({ " / ", IM_COL32(130, 135, 150, 200) });
+                    segs.push_back({ bCh,   IM_COL32(225, 175, 125, 255) }); // Chaos amber
                 }
             } else {
-                std::snprintf(pbuf, sizeof(pbuf), "?");
+                segs.push_back({ "?", IM_COL32(150, 155, 165, 210) });
             }
 
-            const std::string tag = isBest ? (std::string("BEST  ") + pbuf) : std::string(pbuf);
-            const ImVec2 tsz = ImGui::CalcTextSize(tag.c_str());
-            const float bx = r.x + r.w + 8.0f;
-            const float by = r.y + (r.h - tsz.y) * 0.5f - 3.0f;
-            const ImVec2 bmin(bx, by);
-            const ImVec2 bmax(bx + tsz.x + 12.0f, by + tsz.y + 6.0f);
+            const char* bestBadge = "BEST";
+            const ImVec2 badgeSz = isBest ? ImGui::CalcTextSize(bestBadge) : ImVec2(0.0f, 0.0f);
+            const float badgeW   = isBest ? (badgeSz.x + 12.0f) : 0.0f;
+            const float badgeGap = isBest ? 8.0f : 0.0f;
 
-            dl->AddRectFilled(bmin, bmax, isBest ? IM_COL32(20, 65, 30, 235) : IM_COL32(18, 18, 24, 220), 4.0f);
-            dl->AddRect(bmin, bmax, isBest ? IM_COL32(75, 240, 115, 255) : IM_COL32(110, 110, 130, 200), 4.0f, 0, isBest ? 1.8f : 1.0f);
-            dl->AddText(ImVec2(bx + 6.0f, by + 3.0f),
-                        isBest ? IM_COL32(120, 255, 150, 255) : (r.priced ? IM_COL32(255, 225, 120, 255) : IM_COL32(150, 150, 150, 220)),
-                        tag.c_str());
+            float textW = 0.0f;
+            for (const auto& s : segs) textW += ImGui::CalcTextSize(s.text.c_str()).x;
+
+            const float padX  = 9.0f;
+            const float pillW = padX * 2.0f + badgeW + badgeGap + textW;
+            const float by    = r.y + (r.h - pillH) * 0.5f;
+            const ImVec2 bmin(colX, by);
+            const ImVec2 bmax(colX + pillW, by + pillH);
+
+            dl->AddRectFilled(bmin, bmax,
+                              isBest ? IM_COL32(16, 44, 24, 238) : IM_COL32(16, 18, 24, 222), 6.0f);
+            dl->AddRect(bmin, bmax,
+                        isBest ? IM_COL32(80, 240, 120, 245) : IM_COL32(90, 96, 115, 165),
+                        6.0f, 0, isBest ? 1.8f : 1.0f);
+
+            float curX = colX + padX;
+            const float textY = by + (pillH - lineH) * 0.5f;
+
+            if (isBest) {
+                const ImVec2 pmin(curX, by + 3.0f);
+                const ImVec2 pmax(curX + badgeW, by + pillH - 3.0f);
+                dl->AddRectFilled(pmin, pmax, IM_COL32(65, 210, 105, 235), 4.0f);
+                dl->AddText(ImVec2(curX + 6.0f, textY), IM_COL32(10, 24, 14, 255), bestBadge);
+                curX += badgeW + badgeGap;
+            }
+
+            for (const auto& s : segs) {
+                dl->AddText(ImVec2(curX, textY), s.col, s.text.c_str());
+                curX += ImGui::CalcTextSize(s.text.c_str()).x;
+            }
         }
     }
 
@@ -1186,6 +1247,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.2.0",
+    "1.2.1",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
