@@ -1304,8 +1304,22 @@ private:
                 const float origX = rawSteps[i].x;
                 const float origY = rawSteps[i].y;
 
-                // Keep at least a small separation if this step is a bridge or distinct charge
-                const float minSep = 18.0f;
+                // Keep at least a small separation; if this step covers nothing (pure bridge),
+                // keep it centered between prev and next instead of bunching up against next.
+                if (assigned[i].empty()) {
+                    float mx = 0.5f * (prevX + nextX);
+                    float my = 0.5f * (prevY + nextY);
+                    if (walkGrid.SnapWalkable(mx, my, 8) &&
+                        Dist2D(prevX, prevY, mx, my) <= maxStep * 0.97f &&
+                        Dist2D(mx, my, nextX, nextY) <= maxStep * 0.97f &&
+                        walkGrid.HasClearPath(prevX, prevY, mx, my) &&
+                        walkGrid.HasClearPath(mx, my, nextX, nextY)) {
+                        rawSteps[i].x = mx;
+                        rawSteps[i].y = my;
+                    }
+                    continue;
+                }
+                const float minSep = 26.0f;
                 float lo = 0.0f, hi = 0.85f;
                 for (int it = 0; it < 12; ++it) {
                     const float mid = 0.5f * (lo + hi);

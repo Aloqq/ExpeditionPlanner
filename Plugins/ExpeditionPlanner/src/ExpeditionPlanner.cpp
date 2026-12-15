@@ -766,10 +766,18 @@ private:
             const auto& node = plan.route[placed];
             float fromX = plan.startX, fromY = plan.startY, fromZ = plan.startZ;
             if (placed > 0) {
+                // Prefer the actual last placed bomb nearest to the previous planned step
                 const auto& prevNode = plan.route[placed - 1];
-                fromX = prevNode.gridX;
-                fromY = prevNode.gridY;
-                fromZ = prevNode.terrainZ;
+                float bestD = 1e9f;
+                for (const auto& pb : plan.placedBombs) {
+                    const float d = ExpRouter::Dist2D(pb.gridX, pb.gridY, prevNode.gridX, prevNode.gridY);
+                    if (d < bestD) {
+                        bestD = d;
+                        fromX = pb.gridX;
+                        fromY = pb.gridY;
+                        fromZ = pb.terrainZ;
+                    }
+                }
             }
 
             ImVec2 fromScreen, curScreen;
@@ -782,7 +790,11 @@ private:
             drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
                              7.0f, IM_COL32(70, 235, 110, 80), IM_COL32(255, 255, 255, 240));
 
-            if (okCur) {
+            const auto sz = ctx()->Game.GetScreenSize();
+            const bool onScreen = okCur && curScreen.x >= 20.0f && curScreen.x <= sz.Width - 20.0f &&
+                                  curScreen.y >= 20.0f && curScreen.y <= sz.Height - 20.0f;
+
+            if (onScreen) {
                 if (okFrom) {
                     dl->AddLine(fromScreen, curScreen, IM_COL32(70, 235, 110, 220), 2.8f);
                 }
@@ -793,6 +805,26 @@ private:
                 const ImVec2 nsz = ImGui::CalcTextSize(numBuf);
                 dl->AddText(ImVec2(curScreen.x - nsz.x * 0.5f, curScreen.y - nsz.y * 0.5f),
                             IM_COL32(255, 255, 255, 255), numBuf);
+            } else {
+                // Target is off-screen: draw directional arrow around screen center toward next step
+                const float cx = sz.Width * 0.5f;
+                const float cy = sz.Height * 0.5f;
+                float dx = okCur ? (curScreen.x - cx) : (node.gridX - fromX);
+                float dy = okCur ? (curScreen.y - cy) : (node.gridY - fromY);
+                const float len = std::hypot(dx, dy);
+                if (len > 1e-3f) {
+                    dx /= len;
+                    dy /= len;
+                    const float ringR = (std::min)(sz.Width, sz.Height) * 0.22f;
+                    const ImVec2 tip(cx + dx * (ringR + 14.0f), cy + dy * (ringR + 14.0f));
+                    const ImVec2 baseL(cx + dx * ringR - dy * 8.0f, cy + dy * ringR + dx * 8.0f);
+                    const ImVec2 baseR(cx + dx * ringR + dy * 8.0f, cy + dy * ringR - dx * 8.0f);
+                    dl->AddTriangleFilled(tip, baseL, baseR, IM_COL32(70, 235, 110, 240));
+                    char numBuf[16];
+                    std::snprintf(numBuf, sizeof(numBuf), "#%d", node.index);
+                    dl->AddText(ImVec2(tip.x + dx * 8.0f - 8.0f, tip.y + dy * 8.0f - 7.0f),
+                                IM_COL32(70, 235, 110, 255), numBuf);
+                }
             }
             return;
         }
@@ -846,6 +878,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.6",
+    "1.0.7",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
