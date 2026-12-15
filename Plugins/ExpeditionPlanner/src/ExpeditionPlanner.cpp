@@ -355,6 +355,7 @@ private:
         int                       h     = 0;
         bool                      valid = false;
     };
+    void*       m_lastD3DDevice = nullptr;
     CurrencyTex m_currencyTex[3]{};      // 0 = Divine, 1 = Chaos, 2 = Exalted
     bool        m_currencyTexTried[3]{};
 
@@ -422,7 +423,11 @@ private:
     }
 
     const CurrencyTex* GetCurrencyTex(int idx) {
-        if (idx < 0 || idx > 2) return nullptr;
+        if (idx < 0 || idx > 2 || !ctx()) return nullptr;
+        if (ctx()->D3DDevice != m_lastD3DDevice) {
+            ReleaseCurrencyTextures();
+            m_lastD3DDevice = ctx()->D3DDevice;
+        }
         if (!m_currencyTexTried[idx]) {
             m_currencyTexTried[idx] = true;
             LoadCurrencyTexture(idx);
@@ -491,7 +496,8 @@ private:
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if ((now - m_lastRsDiscover) < std::chrono::milliseconds(700)) return 0;
+        if ((now - m_lastRsDiscover) < std::chrono::milliseconds(1500)) return 0;
+        if (ctx()->Runeshape.Runeshapes().empty()) return 0;
         m_lastRsDiscover = now;
 
         const uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
@@ -506,7 +512,7 @@ private:
         {
             std::vector<uintptr_t> q{ urs };
             std::unordered_set<uintptr_t> seen;
-            for (size_t head = 0; head < q.size() && seen.size() < 35000; ++head) {
+            for (size_t head = 0; head < q.size() && seen.size() < 12000; ++head) {
                 const uintptr_t node = q[head];
                 if (!node || !seen.insert(node).second) continue;
                 const std::string id = ctx()->Ui.GetStringId(node);
@@ -1400,6 +1406,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.2.4",
+    "1.2.5",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
