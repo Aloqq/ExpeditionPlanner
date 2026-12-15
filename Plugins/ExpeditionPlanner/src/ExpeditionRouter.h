@@ -676,8 +676,8 @@ private:
         ep.isGrand = isGrand;
         if (s.AutoCalcParams) {
             ep.maxCharges = isGrand ? 15 : 5;
-            ep.maxStep    = 150.0f;
-            ep.blastR     = 85.0f;
+            ep.maxStep    = 85.0f;
+            ep.blastR     = 38.0f;
         } else {
             const ExpeditionModeProfile& prof = isGrand ? s.GrandProfile : s.NormalProfile;
             ep.maxCharges = std::clamp(prof.MaxCharges, 1, 25);
@@ -1211,7 +1211,7 @@ private:
                                 bestRem = (std::max)(bestRem, objs[k].weight / (1.0f + dk * 0.02f));
                             }
                         }
-                        nxt.heuristic = nxt.score + 0.15f * bestRem;
+                        nxt.heuristic = nxt.score - 0.12f * d + 0.15f * bestRem;
                         nextBeam.push_back(std::move(nxt));
                     }
 

@@ -776,11 +776,11 @@ private:
             const bool okFrom = ctx()->Render.WorldToScreen(fromX * conv, fromY * conv, fromZ, fromScreen.x, fromScreen.y);
             const bool okCur  = ctx()->Render.WorldToScreen(node.gridX * conv, node.gridY * conv, node.terrainZ, curScreen.x, curScreen.y);
 
-            // Highlighted placement target ring on the ground
+            // Draw exact blast radius for the single next placement + center ring
             drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
-                             14.0f, IM_COL32(70, 235, 110, 45), IM_COL32(70, 235, 110, 230));
+                             plan.effective.blastR, IM_COL32(70, 235, 110, 22), IM_COL32(70, 235, 110, 200));
             drawGroundCircle(node.gridX, node.gridY, node.terrainZ,
-                             7.0f, IM_COL32(70, 235, 110, 90), IM_COL32(255, 255, 255, 240));
+                             7.0f, IM_COL32(70, 235, 110, 80), IM_COL32(255, 255, 255, 240));
 
             if (okCur) {
                 if (okFrom) {
@@ -846,6 +846,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.0.4",
+    "1.0.5",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
