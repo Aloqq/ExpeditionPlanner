@@ -417,6 +417,8 @@ public:
             ResetArea(snap.AreaChangeCounter);
         }
 
+        // Rebuild live placed bombs every frame so Undo / removal is detected immediately
+        m_placedBombs.clear();
         bool entityChanged = false;
         for (const auto& e : snap.Entities) {
             if (!e.IsValid) continue;
@@ -532,6 +534,7 @@ public:
                         combined.find("kalguur") != std::string::npos) {
                         kind = TargetKind::KaruiChest;
                     } else if (combined.find("waystone") != std::string::npos ||
+                               combined.find("chestmaps") != std::string::npos ||
                                combined.find("_maps") != std::string::npos ||
                                combined.find("/maps") != std::string::npos ||
                                combined.find("mapchest") != std::string::npos) {
@@ -563,6 +566,7 @@ public:
                     isTarget = true;
                     kind = TargetKind::CurrencyChest;
                 } else if (combined.find("waystone") != std::string::npos ||
+                           combined.find("chestmaps") != std::string::npos ||
                            combined.find("_maps") != std::string::npos ||
                            combined.find("/maps") != std::string::npos ||
                            combined.find("mapchest") != std::string::npos) {
@@ -1300,13 +1304,16 @@ private:
                 const float origX = rawSteps[i].x;
                 const float origY = rawSteps[i].y;
 
-                float lo = 0.0f, hi = 0.90f;
+                // Keep at least a small separation if this step is a bridge or distinct charge
+                const float minSep = 18.0f;
+                float lo = 0.0f, hi = 0.85f;
                 for (int it = 0; it < 12; ++it) {
                     const float mid = 0.5f * (lo + hi);
                     const float tx = origX + (nextX - origX) * mid;
                     const float ty = origY + (nextY - origY) * mid;
 
                     bool ok = (Dist2D(prevX, prevY, tx, ty) <= maxStep * 0.97f) &&
+                              (Dist2D(tx, ty, nextX, nextY) >= minSep) &&
                               walkGrid.IsWalkableF(tx, ty) &&
                               walkGrid.HasClearPath(prevX, prevY, tx, ty) &&
                               walkGrid.HasClearPath(tx, ty, nextX, nextY);
@@ -1324,6 +1331,36 @@ private:
                 rawSteps[i].x = origX + (nextX - origX) * lo;
                 rawSteps[i].y = origY + (nextY - origY) * lo;
             }
+        }
+
+        // Remove redundant empty steps if prev -> next is already directly reachable
+        for (size_t i = 0; i < rawSteps.size(); ) {
+            const float prevX = (i == 0) ? res.startX : rawSteps[i - 1].x;
+            const float prevY = (i == 0) ? res.startY : rawSteps[i - 1].y;
+            bool emptyCover = true;
+            for (size_t k = 0; k < nObj; ++k) {
+                if (Dist2D(rawSteps[i].x, rawSteps[i].y, objs[k].x, objs[k].y) <= blastR) {
+                    // Check if any previous step already covered it or if this step is truly needed
+                    bool already = false;
+                    for (size_t p = 0; p < i; ++p) {
+                        if (Dist2D(rawSteps[p].x, rawSteps[p].y, objs[k].x, objs[k].y) <= blastR) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        emptyCover = false;
+                        break;
+                    }
+                }
+            }
+            if (emptyCover && i + 1 < rawSteps.size() &&
+                Dist2D(prevX, prevY, rawSteps[i + 1].x, rawSteps[i + 1].y) <= maxStep * 0.97f &&
+                walkGrid.HasClearPath(prevX, prevY, rawSteps[i + 1].x, rawSteps[i + 1].y)) {
+                rawSteps.erase(rawSteps.begin() + static_cast<ptrdiff_t>(i));
+                continue;
+            }
+            ++i;
         }
 
         // Materialize final RouteNodes & coverage stats
