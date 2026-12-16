@@ -13,13 +13,16 @@ A **POEFixer (SDK v6)** plugin for **Path of Exile 2** that replaces the built-i
 - **Live poe.ninja Price Check** — fetches PoE 2 Exchange API prices directly (with automatic league detection and `poe2scout` fallback).
 - **Tiered Runeshape Overview** — displays Runeshapes sorted by tier (`S / A / B / Trash`) on map entry, with full recipe breakdown and manual per-station overrides (`Auto / Force / Skip`).
 - **Custom Explosive Chain Planner**:
-  - Guarantees inclusion of Runeshapes above your minimum price threshold.
+  - **Auto** prioritizes reachable Runeshapes by total recipe price. The target price controls routing. The map threshold only controls the FARM / SKIP banner.
+  - **Rune stacking** targets remnants for ground loot. It prioritizes Opulence, new propagation slots and rune weights from Fixer. It skips chest detours and price thresholds. Expand a station to see the recommended recipe first, along with propagation and weight.
   - Switches to a pure **Loot / Currency** chain when all Runeshapes are below threshold.
   - **Cluster Packing** — evaluates pair/triple centroids and ring offsets to cover multiple chests with a single explosive.
   - **Forward Circle Shifting** — shifts each blast circle toward the next step in the chain instead of dead-centering on a single chest, extending total reach.
   - **Separate Grand & Normal Profiles** + automatic scaling from map modifiers (explosive count, placement range, blast radius).
 - **Customizable Target Weights** — Karui/Sealed chests, Rare Currency, Strongboxes, Currency chests, Relics, Other.
 - **Large Map & 3D Ground Overlay** — chain path, numbered charges (`1..N`), blast radii, chest markers, and Runeshape tier badges.
+
+The ground guide appears during placement. The map previews a route near the detonator. The arrow beside **×** collapses or restores the planner. **Log** saves a snapshot to `config/route_debug.log`. Enable **Path diagnostics** to refresh that file automatically.
 
 ### Installation
 
@@ -43,6 +46,8 @@ MSBuild.exe ExpeditionPlanner.sln /p:Configuration=Release /p:Platform=x64
 
 Output DLL: `x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`.
 
+After a Release build, run `.\tests\Run.ps1` in an x64 Visual Studio developer PowerShell to check the route planner and load the DLL with a simulated SDK host and ImGui. The tests run offline.
+
 ---
 
 ## Русский
@@ -54,13 +59,16 @@ Output DLL: `x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`.
 - **Прайс-чек с poe.ninja** — загрузка актуальных цен PoE 2 Exchange API (с автоматическим выбором лиги и фоллбэком на `poe2scout`).
 - **Тиры Runeshape при входе на карту** — сортировка монолитов по тирам (`S / A / B / Trash`), настраиваемый минимальный порог цены, просмотр всех рецептов и ручное управление целью (`Авто / +Цель / Игнор`).
 - **Собственный маршрутизатор цепи взрывчатки**:
-  - все Runeshape дороже минимального порога обязательно включаются в маршрут;
+  - **Авто** отдаёт приоритет достижимым монолитам по суммарной цене награды. Минимальная цена цели влияет на маршрут, а порог стоимости карты управляет только рекомендацией FARM / SKIP.
+  - **Накопление рун** строит маршрут для добычи с монстров у монолитов. В приоритете Opulence, свободные слоты переноса и веса рун из Fixer. Режим не ведёт к сундукам и не отбрасывает монолиты по цене. В раскрытом списке первым идёт рекомендуемый рецепт с рунами переноса и весом.
   - если все Runeshape ниже порога («мусор»), цепь строится чисто по ценным сундукам и валюте;
   - **оптимизация кластеров** — накрывает одним кругом несколько сундуков с максимальным суммарным весом;
   - **смещение кругов вперёд** — не ставит круг в центр одиночной цели, а сдвигает его в сторону следующего шага цепи, экономя дистанцию;
   - **отдельные профили для Grand и обычных экспедиций** + автоучёт модов карты (радиус, дистанция, число бомб).
 - **Настраиваемые веса целей** — замурованный сундук (Каруи), редкая валюта, ларцы/уники (`Strongbox`), валютный сундук, реликвии (`Relic`), прочее (`Other`).
 - **Отрисовка на большой карте и 3D на земле** — линия цепи, нумерация зарядов `1..N`, круги радиуса взрыва, подсветка целей и тир-бейджи.
+
+Подсказка на земле видна только во время расстановки. На большой карте маршрут доступен рядом с детонатором. Стрелка рядом с **×** сворачивает и разворачивает окно. Кнопка **Лог** сохраняет снимок в `config/route_debug.log`. Для автоматического обновления файла включите диагностику путей.
 
 ### Установка
 

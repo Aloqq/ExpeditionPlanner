@@ -7,7 +7,15 @@
 #include "PlannerSettings.h"
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cmath>
+#include <future>
+#include <memory>
+#include <optional>
+#include <stop_token>
+#include <tuple>
+#include <unordered_set>
 #include <cstdint>
 #include <cstdio>
 #include <sstream>
@@ -60,6 +68,10 @@ struct PricedReward {
     bool        fromNinja   = false;
     std::string propagatingRunes;
     int         propagatingCount = 0;
+    bool        propagatingHasRare = false;
+    bool        opulence = false;
+    int         comboWeight = 0;
+    int         recipeSize = 0;
 };
 
 struct RuneshapeInfo {
@@ -69,6 +81,13 @@ struct RuneshapeInfo {
     int         holeCount     = 0;
     bool        isUnique      = false;
     bool        completed     = false;
+    bool        forced        = false;
+    bool        ignored       = false;
+    bool        opulence      = false;
+    bool        propagatingRare = false;
+    uint32_t    propagationMask = 0;
+    int         propagationCount = 0;
+    int         comboWeight = 0;
 
     bool        hasCoords     = false;
     float       gridX         = 0.0f;
@@ -138,6 +157,7 @@ struct PlacedBomb {
     float    gridX    = 0.0f;
     float    gridY    = 0.0f;
     float    terrainZ = 0.0f;
+    bool     sleeping = false;
 };
 
 struct RouteNode {
@@ -157,6 +177,8 @@ struct PlanResult {
     uint64_t    areaCounter   = 0;
     bool        hasExpedition = false;
     bool        hasDetonator  = false;
+    bool        canPlan       = false;
+    bool        stacking      = false;
     float       startX        = 0.0f;
     float       startY        = 0.0f;
     float       startZ        = 0.0f;
@@ -216,6 +238,23 @@ inline std::string WideToAsciiLower(const std::wstring& w) {
     return s;
 }
 
+inline bool HasOpulence(std::string_view runes) {
+    const auto names = ToAsciiLower(runes);
+    return names.find("opulence") != std::string::npos || names.find("opulent") != std::string::npos;
+}
+
+// Only the dedicated ground-loot preset trades recipe value for propagation.
+inline bool BetterRecipe(const PricedReward& a, const PricedReward& b, bool stacking) {
+    if (stacking) {
+        if (a.opulence != b.opulence) return a.opulence;
+        if (a.propagatingCount != b.propagatingCount) return a.propagatingCount > b.propagatingCount;
+        if (a.comboWeight != b.comboWeight) return a.comboWeight > b.comboWeight;
+        if (a.propagatingHasRare != b.propagatingHasRare) return a.propagatingHasRare;
+        if (a.recipeSize != b.recipeSize) return a.recipeSize > b.recipeSize;
+    }
+    return a.totalDiv > b.totalDiv;
+}
+
 inline float Dist2D(float x1, float y1, float x2, float y2) {
     const float dx = x2 - x1;
     const float dy = y2 - y1;
@@ -260,7 +299,7 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
         << " OtherChest=" << s.WeightOtherChest << "\n";
     out << "Detonator: " << (plan.hasDetonator ? "FOUND" : "NOT FOUND")
         << " start=(" << plan.startX << ", " << plan.startY << ")\n";
-    out << "Mode: " << (plan.targetingRuneshape ? "Runeshape+Loot" : "LootOnly")
+    out << "Mode: " << (plan.stacking ? "RuneStacking" : plan.targetingRuneshape ? "Runeshape+Loot" : "LootOnly")
         << " | RouteDiv=" << plan.totalRouteDiv
         << " Score=" << plan.totalRouteScore << "\n";
 
@@ -276,6 +315,8 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
             << " valuable=" << (rs.isValuable ? 1 : 0)
             << " inRoute=" << (rs.inRoute ? 1 : 0)
             << " completed=" << (rs.completed ? 1 : 0)
+            << " opulence=" << rs.opulence << " propagation=" << rs.propagationCount
+            << " combo=" << rs.comboWeight << " slots=" << rs.holeCount
             << " pos=(" << rs.gridX << ", " << rs.gridY << ")"
             << " dist=" << rs.distFromStart
             << " best=" << rs.bestCount << "x " << rs.bestName
@@ -426,12 +467,20 @@ public:
         m_detonatorFound = false;
         m_bossFound      = false;
         m_detX = m_detY = m_detZ = 0.0f;
-        m_detonators.clear();
+        CancelRoute();
+        m_lastActiveDetId = 0;
+        m_finished = false;
+        m_previousDetonators.clear();
+        m_finishedDetonators.clear();
+        m_lastRuneshapes.clear();
+        m_grid.reset();
+        m_gridData = nullptr;
+        m_hasIndicator = false;
         m_cachedTargets.clear();
         m_cachedCoords.clear();
         m_diagEntities.clear();
         m_animatedCache.clear();
-        m_baseNameCache.clear();
+        m_seenTargets.clear();
         m_placedBombs.clear();
         ManualOverrides.clear();
         m_lastPlan = {};
@@ -440,6 +489,7 @@ public:
 
     uint64_t CurrentAreaCounter() const { return m_areaCounter; }
     void InvalidateRoute() { m_dirty = true; }
+    bool NeedsUpdate() const { return m_dirty; }
     uint64_t PlanVersion() const { return m_planVersion; }
 
     const PlanResult& Update(const PluginSDK::Snapshot& snap,
@@ -447,124 +497,100 @@ public:
                              const NinjaPricerClient& ninja,
                              const PlannerSettings& settings,
                              const WalkGridView& walkGrid,
-                             bool forceRecompute) {
+                             bool forceRecompute, bool diagnostics = false) {
         if (snap.AreaChangeCounter != m_areaCounter) {
             ResetArea(snap.AreaChangeCounter);
         }
 
-        // Track placed bombs seen this frame; remove bombs that were near the player (<= 220 grid)
-        // and disappeared (Undo), while keeping far-away bombs that simply left the awake bubble.
+        auto stations = ctx->Runeshape.Runeshapes();
+        std::unordered_set<uint32_t> stationIds;
+        for (const auto& rs : stations) stationIds.insert(static_cast<uint32_t>(rs.entityId));
         std::unordered_map<uint32_t, PlacedBomb> frameBombs;
+        std::vector<PlacedBomb> detonators;
+        std::vector<PlacedBomb> detonationEvidence;
+        m_seenTargets.clear();
         m_hasIndicator = false;
+        m_indicatorFail = false;
         bool entityChanged = false;
+        int animatedReadsLeft = 32;
         for (const auto& e : snap.Entities) {
             if (!e.IsValid) continue;
 
-            m_cachedCoords[e.Id] = { e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+            if (stationIds.contains(e.Id)) {
+                auto& coord = m_cachedCoords[e.Id];
+                if (coord.x != e.GridPositionX || coord.y != e.GridPositionY || coord.z != e.TerrainHeight) {
+                    coord = { e.GridPositionX, e.GridPositionY, e.TerrainHeight };
+                    entityChanged = true;
+                }
+            }
 
-            const std::string pathLower = WideToAsciiLower(e.Path);
-            const bool isExpPath =
-                (pathLower.find("expedition") != std::string::npos) ||
-                (pathLower.find("runeshape") != std::string::npos) ||
-                (pathLower.find("kalguur") != std::string::npos) ||
-                (pathLower.find("explosive") != std::string::npos) ||
-                (pathLower.find("detonator") != std::string::npos);
+            // Do not materialize diagnostic strings or read components for the
+            // hundreds of monsters, projectiles and wires spawned after a chain.
+            if (e.EntityType == PluginSDK::EntityType::Item || e.EntityType == PluginSDK::EntityType::Player)
+                continue;
+            const auto pathLower = WideToAsciiLower(e.Path);
+            const bool isExpPath = pathLower.find("expedition") != std::string::npos ||
+                                   pathLower.find("runeshape") != std::string::npos ||
+                                   pathLower.find("kalguur") != std::string::npos;
+            if (e.EntityType == PluginSDK::EntityType::Monster) {
+                if (isExpPath && (e.Rarity >= 3 || pathLower.find("boss") != std::string::npos))
+                    m_bossFound = true;
+                if (!e.IsSleeping && pathLower.find("/monsters/leagueexpedition") != std::string::npos)
+                    detonationEvidence.push_back({e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight});
+                continue;
+            }
+            if (!isExpPath && e.EntityType != PluginSDK::EntityType::ExpeditionMarker &&
+                e.EntityType != PluginSDK::EntityType::ExpeditionRemnant &&
+                e.EntitySubtype != PluginSDK::EntitySubtype::ExpeditionChest) continue;
 
-            const bool isInterestingType =
-                isExpPath ||
-                e.EntityType == PluginSDK::EntityType::ExpeditionMarker ||
-                e.EntityType == PluginSDK::EntityType::ExpeditionRemnant ||
-                e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest;
+            // A sleeping detonator can supply a map preview, never a live placement.
+            if (pathLower.find("expeditiondetonator") != std::string::npos) {
+                detonators.push_back({e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight, e.IsSleeping});
+                continue;
+            }
 
-            if (!isInterestingType) continue;
+            if (pathLower.find("expeditionplacementindicator") != std::string::npos) {
+                if (e.IsSleeping) continue;
+                m_hasIndicator = true;
+                m_indicator = {e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight};
+                if (settings.ShowPlacementDebug && e.Components.HasAnimated()) {
+                    const auto anim = ctx->Components.ReadAnimated(e.Components.Animated);
+                    m_indicatorFail = anim.Valid && ToAsciiLower(anim.Path).find("fail") != std::string::npos;
+                }
+                continue;
+            }
+            if (pathLower.find("expeditionexplosive") != std::string::npos &&
+                pathLower.find("fuse") == std::string::npos && pathLower.find("indicator") == std::string::npos) {
+                frameBombs[e.Id] = {e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight};
+                continue;
+            }
+            if (e.EntityType != PluginSDK::EntityType::ExpeditionMarker &&
+                e.EntityType != PluginSDK::EntityType::ExpeditionRemnant &&
+                e.EntityType != PluginSDK::EntityType::Chest &&
+                e.EntitySubtype != PluginSDK::EntitySubtype::ExpeditionChest &&
+                pathLower.find("expeditionrelic") == std::string::npos) continue;
 
-            // Read Animated.Path once per entity id (expensive only on first encounter)
             std::string animLower;
             if (auto ait = m_animatedCache.find(e.Id); ait != m_animatedCache.end()) {
                 animLower = ait->second;
-            } else {
-                if (e.Components.HasAnimated()) {
-                    const auto an = ctx->Components.ReadAnimated(e.Components.Animated);
-                    if (an.Valid && !an.Path.empty()) {
-                        animLower = ToAsciiLower(an.Path);
-                    }
-                }
-                m_animatedCache[e.Id] = animLower;
+            } else if (e.Components.HasAnimated() && animatedReadsLeft > 0) {
+                --animatedReadsLeft;
+                const auto an = ctx->Components.ReadAnimated(e.Components.Animated);
+                if (an.Valid) m_animatedCache[e.Id] = animLower = ToAsciiLower(an.Path);
             }
-
-            std::string baseName;
-            if (auto bit = m_baseNameCache.find(e.Id); bit != m_baseNameCache.end()) {
-                baseName = bit->second;
-            } else {
-                if (e.Components.HasBase()) {
-                    const auto b = ctx->Components.ReadBase(e.Components.Base);
-                    if (b.Valid && !b.BaseTypeName.empty()) {
-                        baseName = b.BaseTypeName;
-                    }
-                }
-                m_baseNameCache[e.Id] = baseName;
-            }
-
-            if (isExpPath && e.EntityType == PluginSDK::EntityType::Monster &&
-                (e.Rarity >= 3 || pathLower.find("boss") != std::string::npos)) {
-                m_bossFound = true;
-            }
-
-            // Record diagnostics for expedition-related entities (or non-ordinary chests)
-            if (isExpPath ||
-                e.EntityType == PluginSDK::EntityType::ExpeditionMarker ||
-                e.EntityType == PluginSDK::EntityType::ExpeditionRemnant ||
-                e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest ||
-                e.EntityType == PluginSDK::EntityType::Chest) {
-                DiagEntity de;
-                de.id       = e.Id;
-                de.type     = static_cast<int>(e.EntityType);
-                de.subtype  = static_cast<int>(e.EntitySubtype);
-                de.rarity   = e.Rarity;
-                de.opened   = e.IsChestOpened;
+            if (diagnostics) {
+                auto& de = m_diagEntities[e.Id];
+                de.id = e.Id;
+                de.type = static_cast<int>(e.EntityType);
+                de.subtype = static_cast<int>(e.EntitySubtype);
+                de.rarity = e.Rarity;
+                de.opened = e.IsChestOpened;
                 de.sleeping = e.IsSleeping;
-                de.gridX    = e.GridPositionX;
-                de.gridY    = e.GridPositionY;
-                de.path     = pathLower;
+                de.gridX = e.GridPositionX;
+                de.gridY = e.GridPositionY;
+                de.path = pathLower;
                 de.animPath = animLower;
-                de.tgtPath  = ToAsciiLower(e.TgtPath);
-                de.baseName = baseName;
-                m_diagEntities[e.Id] = std::move(de);
-            }
-
-            // 1. Detonator detection (track all detonators on the map, pick nearest to player)
-            if (e.EntityType != PluginSDK::EntityType::Monster &&
-                e.EntityType != PluginSDK::EntityType::Player &&
-                pathLower.find("detonator") != std::string::npos) {
-                auto dit = m_detonators.find(e.Id);
-                if (dit == m_detonators.end() ||
-                    std::fabs(dit->second.gridX - e.GridPositionX) > 0.5f ||
-                    std::fabs(dit->second.gridY - e.GridPositionY) > 0.5f) {
-                    m_detonators[e.Id] = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
-                    entityChanged = true;
-                }
-                continue;
-            }
-
-            // 1.5 Track placement indicator & placed explosives
-            if (e.EntityType != PluginSDK::EntityType::Monster &&
-                e.EntityType != PluginSDK::EntityType::Player &&
-                pathLower.find("expeditionplacementindicator") != std::string::npos) {
-                m_hasIndicator  = true;
-                m_indicator     = { e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
-                // Animated.Path contains marker_fail.ao when the game blocks placement at cursor
-                m_indicatorFail = (animLower.find("fail") != std::string::npos);
-                continue;
-            }
-            if (e.EntityType != PluginSDK::EntityType::Monster &&
-                e.EntityType != PluginSDK::EntityType::Player &&
-                pathLower.find("expeditionexplosive") != std::string::npos &&
-                pathLower.find("fuse") == std::string::npos &&
-                pathLower.find("indicator") == std::string::npos) {
-                PlacedBomb pb{ e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight };
-                frameBombs[e.Id] = pb;
-                m_placedBombs[e.Id] = pb;
-                continue;
+                de.tgtPath = ToAsciiLower(e.TgtPath);
             }
 
             // 2. Classify chests, strongboxes, waystones, relics, and special markers
@@ -636,6 +662,9 @@ public:
             }
 
             if (isTarget) {
+                if (e.IsChestOpened && !e.IsSleeping && e.EntitySubtype == PluginSDK::EntitySubtype::ExpeditionChest)
+                    detonationEvidence.push_back({e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight});
+                m_seenTargets.insert(e.Id);
                 auto it = m_cachedTargets.find(e.Id);
                 if (it == m_cachedTargets.end()) {
                     TargetPoint tp;
@@ -651,7 +680,10 @@ public:
                     m_cachedTargets[e.Id] = std::move(tp);
                     entityChanged = true;
                 } else {
-                    if (it->second.opened != e.IsChestOpened) {
+                    if (it->second.opened != e.IsChestOpened || it->second.kind != kind ||
+                        it->second.gridX != e.GridPositionX || it->second.gridY != e.GridPositionY) {
+                        it->second.kind = kind;
+                        it->second.animPath = animLower;
                         it->second.opened = e.IsChestOpened;
                         entityChanged = true;
                     }
@@ -660,6 +692,65 @@ public:
                     it->second.terrainZ = e.TerrainHeight;
                 }
             }
+        }
+
+        if (!diagnostics) m_diagEntities.clear();
+        if (snap.Player.IsValid) {
+            const auto removed = std::erase_if(m_cachedTargets, [&](const auto& entry) {
+                const auto& t = entry.second;
+                return !m_seenTargets.contains(entry.first) &&
+                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, t.gridX, t.gridY) < 180.f;
+            });
+            entityChanged |= removed != 0;
+        }
+
+        // Match to the closest current encounter. Never substitute the player
+        // position for a missing detonator or reuse a previous area's origin.
+        std::sort(detonators.begin(), detonators.end(), [](const auto& a, const auto& b) {
+            return a.entityId < b.entityId;
+        });
+        entityChanged |= !std::equal(detonators.begin(), detonators.end(),
+            m_previousDetonators.begin(), m_previousDetonators.end(), [](const auto& a, const auto& b) {
+                return a.entityId == b.entityId && a.gridX == b.gridX && a.gridY == b.gridY;
+            });
+        auto nearest = [&](float x, float y) -> const PlacedBomb* {
+            const PlacedBomb* result = nullptr;
+            float best = 1e9f;
+            for (const auto& det : detonators) {
+                const float d = Dist2D(x, y, det.gridX, det.gridY);
+                if (d < best) { best = d; result = &det; }
+            }
+            return result;
+        };
+        const auto* active = nearest(snap.Player.GridPositionX, snap.Player.GridPositionY);
+        const uint32_t activeDetId = active ? active->entityId : 0;
+        const bool switched = activeDetId != m_lastActiveDetId;
+        if (switched) m_placedBombs.clear();
+        m_lastActiveDetId = activeDetId;
+        m_detonatorFound = active != nullptr;
+        if (active) {
+            m_detX = active->gridX;
+            m_detY = active->gridY;
+            m_detZ = active->terrainZ;
+        }
+
+        // A spawned expedition monster or opened expedition chest confirms detonation.
+        // Simply losing a charge can also mean Undo, so never latch on loss alone.
+        if (active && !m_hasIndicator && !m_placedBombs.empty()) {
+            for (const auto& object : detonationEvidence) {
+                if (std::any_of(m_placedBombs.begin(), m_placedBombs.end(), [&](const auto& entry) {
+                    const auto& pb = entry.second;
+                    return !frameBombs.contains(entry.first) &&
+                           Dist2D(object.gridX, object.gridY, pb.gridX, pb.gridY) <= m_lastPlan.effective.blastR;
+                })) {
+                    m_finishedDetonators.insert(activeDetId);
+                    break;
+                }
+            }
+        }
+        for (const auto& [id, pb] : frameBombs) {
+            if (active && (detonators.size() == 1 || nearest(pb.gridX, pb.gridY) == active))
+                m_placedBombs[id] = pb;
         }
 
         // Prune undone bombs: if a previously seen bomb is within 220 grid units of the player
@@ -696,46 +787,53 @@ public:
             }
         }
 
-        // Select the detonator closest to the player (handles maps with 2 separate expeditions)
-        uint32_t activeDetId = 0;
-        if (!m_detonators.empty()) {
-            m_detonatorFound = true;
-            if (snap.Player.IsValid) {
-                float bestD = 1e9f;
-                for (const auto& [did, det] : m_detonators) {
-                    const float d = Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, det.gridX, det.gridY);
-                    if (d < bestD) {
-                        bestD = d;
-                        activeDetId = did;
-                        m_detX = det.gridX;
-                        m_detY = det.gridY;
-                        m_detZ = det.terrainZ;
-                    }
-                }
-            } else {
-                const auto& det = m_detonators.begin()->second;
-                activeDetId = det.entityId;
-                m_detX = det.gridX;
-                m_detY = det.gridY;
-                m_detZ = det.terrainZ;
-            }
+        if (detonators.size() > 1) {
+            std::erase_if(stations, [&](const PluginSDK::Runeshape& rs) {
+                const auto it = m_cachedCoords.find(static_cast<uint32_t>(rs.entityId));
+                return it != m_cachedCoords.end() && nearest(it->second.x, it->second.y) != active;
+            });
         }
-        const bool detonatorSwitched = (activeDetId != m_lastActiveDetId);
-        if (detonatorSwitched) m_lastActiveDetId = activeDetId;
-
-        const std::vector<PluginSDK::Runeshape> rawRuneshapes = ctx->Runeshape.Runeshapes();
-        const int ninjaItems = ninja.GetStatus().itemCount;
-        const bool bombsChanged = (liveBombs.size() != m_lastBombCount);
-        if (entityChanged || detonatorSwitched || forceRecompute || m_dirty || bombsChanged ||
-            rawRuneshapes.size() != m_lastRuneshapeCount ||
-            ninjaItems != m_lastNinjaItemCount ||
-            (walkGrid.Valid() && !m_hadWalkGrid)) {
-            m_hadWalkGrid = walkGrid.Valid();
-            m_lastRuneshapeCount = rawRuneshapes.size();
-            m_lastNinjaItemCount = ninjaItems;
-            m_lastBombCount      = liveBombs.size();
-            m_lastPlan.placedBombs = liveBombs;
-            RebuildPlan(snap, ctx, rawRuneshapes, liveBombs, ninja, settings, walkGrid);
+        std::sort(stations.begin(), stations.end(), [](const auto& a, const auto& b) { return a.entityId < b.entityId; });
+        const bool stationsChanged = !std::equal(stations.begin(), stations.end(),
+            m_lastRuneshapes.begin(), m_lastRuneshapes.end(), [](const auto& a, const auto& b) {
+                return a.entityId == b.entityId && a.completed == b.completed && a.comboWeight == b.comboWeight &&
+                       a.rewardCount == b.rewardCount && a.bestIndex == b.bestIndex && a.holeCount == b.holeCount &&
+                       a.anchorName == b.anchorName && a.propagatingSlots == b.propagatingSlots && a.bestRunes == b.bestRunes;
+            });
+        const bool allDone = !stations.empty() &&
+            std::all_of(stations.begin(), stations.end(), [](const auto& rs) { return rs.completed; });
+        if (allDone && active) m_finishedDetonators.insert(activeDetId);
+        const bool finished = allDone || m_finishedDetonators.contains(activeDetId);
+        if (!active || finished) liveBombs.clear();
+        if (finished) m_placedBombs.clear();
+        const bool nearby = active && !active->sleeping && snap.Player.IsValid &&
+            Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, m_detX, m_detY) <= 220.f;
+        // An active chain can extend far beyond the initial awake radius.
+        // An isolated cursor cannot start one at a distant sleeping detonator.
+        const bool canPlan = active && !finished && snap.Player.IsValid &&
+                             (nearby || !liveBombs.empty());
+        const bool bombsChanged = !std::equal(liveBombs.begin(), liveBombs.end(),
+            m_lastPlan.placedBombs.begin(), m_lastPlan.placedBombs.end(), [](const auto& a, const auto& b) {
+                return a.entityId == b.entityId && a.gridX == b.gridX && a.gridY == b.gridY;
+            });
+        const auto ninjaRevision = ninja.Revision();
+        const auto hostRevision = ctx->Prices.GetRevision();
+        if (entityChanged || switched || forceRecompute || m_dirty || bombsChanged || stationsChanged ||
+            canPlan != m_lastPlan.canPlan || finished != m_finished || diagnostics != m_diagnostics ||
+            ninjaRevision != m_ninjaRevision || hostRevision != m_hostRevision ||
+            walkGrid.data != m_gridData || m_bossFound != m_lastPlan.hasBoss) {
+            m_previousDetonators = std::move(detonators);
+            m_finished = finished;
+            m_diagnostics = diagnostics;
+            m_lastRuneshapes = std::move(stations);
+            m_ninjaRevision = ninjaRevision;
+            m_hostRevision = hostRevision;
+            if (walkGrid.data != m_gridData) {
+                m_gridData = walkGrid.data;
+                m_grid.reset();
+            }
+            CancelRoute();
+            RebuildPlan(snap, ctx, m_lastRuneshapes, liveBombs, ninja, settings, walkGrid, canPlan);
             m_dirty = false;
             ++m_planVersion;
         }
@@ -748,6 +846,41 @@ public:
 
     const PlanResult& LastPlan() const { return m_lastPlan; }
 
+    // Only the UI thread touches host services. At most one search runs and
+    // one replacement waits, even while the user is moving sliders or undoing.
+    void PollRoute() {
+        if (m_search.valid()) {
+            if (m_search.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            auto result = m_search.get();
+            if (!m_cancel.stop_requested()) {
+                result.hasIndicator = m_hasIndicator;
+                result.indicator = m_indicator;
+                result.indicatorFail = m_indicatorFail;
+                m_lastPlan = std::move(result);
+                ++m_planVersion;
+            }
+        }
+        if (!m_nextSearch) return;
+        auto job = std::move(*m_nextSearch);
+        m_nextSearch.reset();
+        m_cancel = std::stop_source{};
+        m_search = std::async(std::launch::async,
+            [plan = m_lastPlan, job = std::move(job), stop = m_cancel.get_token()]() mutable {
+                BuildRouteInternal(plan, job.settings, job.view, stop);
+                return std::move(plan);
+            });
+    }
+
+    bool Searching() const { return m_nextSearch.has_value() || m_search.valid(); }
+
+    void Shutdown() {
+        ResetArea(0);
+        if (m_search.valid()) m_search.wait();
+        m_search = {};
+    }
+
+    ~ExpeditionAnalyzer() { Shutdown(); }
+
 private:
     struct CachedCoord {
         float x = 0.0f, y = 0.0f, z = 0.0f;
@@ -757,26 +890,43 @@ private:
     bool     m_detonatorFound = false;
     bool     m_bossFound      = false;
     float    m_detX = 0.0f, m_detY = 0.0f, m_detZ = 0.0f;
-    std::unordered_map<uint32_t, PlacedBomb> m_detonators;
+    std::vector<PlacedBomb> m_previousDetonators;
+    std::unordered_set<uint32_t> m_finishedDetonators;
+    std::unordered_set<uint32_t> m_seenTargets;
     uint32_t m_lastActiveDetId = 0;
 
     std::unordered_map<uint32_t, TargetPoint> m_cachedTargets;
     std::unordered_map<uint32_t, CachedCoord> m_cachedCoords;
     std::unordered_map<uint32_t, DiagEntity>  m_diagEntities;
     std::unordered_map<uint32_t, std::string> m_animatedCache;
-    std::unordered_map<uint32_t, std::string> m_baseNameCache;
     std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
     bool                                      m_hasIndicator  = false;
     PlacedBomb                                m_indicator{};
     bool                                      m_indicatorFail = false;
 
-    size_t     m_lastRuneshapeCount = 0;
-    size_t     m_lastBombCount      = 0;
-    int        m_lastNinjaItemCount = -1;
-    bool       m_hadWalkGrid = false;
+    std::vector<PluginSDK::Runeshape> m_lastRuneshapes;
+    uint64_t m_ninjaRevision = 0, m_hostRevision = 0;
+    bool m_finished = false;
+    bool m_diagnostics = false;
     bool       m_dirty = true;
     uint64_t   m_planVersion = 0;
     PlanResult m_lastPlan;
+
+    struct SearchJob {
+        PlannerSettings settings;
+        WalkGridView view;
+        std::shared_ptr<const std::vector<uint8_t>> grid;
+    };
+    const uint8_t* m_gridData = nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> m_grid;
+    std::optional<SearchJob> m_nextSearch;
+    std::stop_source m_cancel;
+    std::future<PlanResult> m_search;
+
+    void CancelRoute() {
+        m_cancel.request_stop();
+        m_nextSearch.reset();
+    }
 
     static float WeightForKind(TargetKind k, const PlannerSettings& s) {
         switch (k) {
@@ -859,15 +1009,20 @@ private:
                      const std::vector<PlacedBomb>& liveBombs,
                      const NinjaPricerClient& ninja,
                      const PlannerSettings& s,
-                     const WalkGridView& walkGrid) {
+                     const WalkGridView& walkGrid, bool canPlan) {
         PlanResult res;
         res.areaName      = snap.CurrentAreaName;
         res.areaCounter   = snap.AreaChangeCounter;
         res.hasDetonator  = m_detonatorFound;
         res.hasBoss       = m_bossFound;
         res.placedBombs   = liveBombs;
-        res.hasExpedition = m_detonatorFound || !rawRuneshapes.empty() || !m_cachedTargets.empty();
-        if (!res.hasExpedition) {
+        res.canPlan = canPlan;
+        res.stacking = s.ActivePreset == RoutePreset::RuneStacking;
+        res.hasExpedition = !m_finished && (m_detonatorFound || !rawRuneshapes.empty());
+        // The player can still be choosing a recipe after placement ends.
+        // Preserve prices for unclaimed stations without resuming routing.
+        if (!res.hasExpedition && std::none_of(rawRuneshapes.begin(), rawRuneshapes.end(),
+                                                [](const auto& rs) { return !rs.completed; })) {
             m_lastPlan = std::move(res);
             return;
         }
@@ -885,10 +1040,6 @@ private:
             res.startX = m_detX;
             res.startY = m_detY;
             res.startZ = m_detZ;
-        } else if (snap.Player.IsValid) {
-            res.startX = snap.Player.GridPositionX;
-            res.startY = snap.Player.GridPositionY;
-            res.startZ = snap.Player.TerrainHeight;
         }
 
         // 1. Evaluate Runeshapes
@@ -901,6 +1052,12 @@ private:
             info.holeCount  = rs.holeCount;
             info.isUnique   = rs.isUnique;
             info.completed  = rs.completed;
+            const auto ov = ManualOverrides.find(info.entityId);
+            info.forced = ov != ManualOverrides.end() && ov->second > 0;
+            info.ignored = ov != ManualOverrides.end() && ov->second < 0;
+            for (const int slot : rs.propagatingSlots) {
+                if (slot >= 0 && slot < 32) info.propagationMask |= 1u << slot;
+            }
 
             auto cit = m_cachedCoords.find(static_cast<uint32_t>(rs.entityId));
             if (cit != m_cachedCoords.end()) {
@@ -926,6 +1083,10 @@ private:
                 pr.count            = rw.count;
                 pr.propagatingRunes = rw.propagatingRunes;
                 pr.propagatingCount = rw.propagatingCount;
+                pr.propagatingHasRare = rw.propagatingHasRare;
+                pr.comboWeight = rw.comboWeight;
+                pr.recipeSize = rw.recipeSize;
+                pr.opulence = HasOpulence(rw.propagatingRunes);
 
                 const auto lk = ninja.Lookup(rw.name, ctx);
                 if (lk.found) {
@@ -943,40 +1104,30 @@ private:
                     pr.unitDiv    = (rw.count > 0) ? (pr.totalDiv / static_cast<float>(rw.count)) : 0.0f;
                 }
 
-                if (pr.priced && pr.totalDiv > info.bestDiv) {
-                    info.bestDiv   = pr.totalDiv;
-                    info.bestChaos = pr.totalChaos;
-                    info.bestName  = pr.name;
-                    info.bestCount = pr.count;
-                    info.bestIdx   = idx;
-                }
                 info.rewards.push_back(std::move(pr));
             }
-
-            std::sort(info.rewards.begin(), info.rewards.end(), [](const PricedReward& a, const PricedReward& b) {
-                return a.totalDiv > b.totalDiv;
+            std::stable_sort(info.rewards.begin(), info.rewards.end(), [&](const auto& a, const auto& b) {
+                return BetterRecipe(a, b, res.stacking);
             });
-            if (!info.rewards.empty() && info.rewards.front().priced) {
+            info.opulence = HasOpulence(info.anchorName);
+            info.comboWeight = rs.comboWeight;
+            if (!info.rewards.empty()) {
+                const auto& best = info.rewards.front();
                 info.bestIdx = 0;
+                info.bestDiv = best.totalDiv;
+                info.bestChaos = best.totalChaos;
+                info.bestName = best.name;
+                info.bestCount = best.count;
+                info.propagationCount = best.propagatingCount;
+                info.propagatingRare = best.propagatingHasRare;
+                info.opulence |= best.opulence;
+                if (best.comboWeight != 0) info.comboWeight = best.comboWeight;
             }
-
+            if (!info.propagationCount) info.propagationCount = std::popcount(info.propagationMask);
             info.tier = ClassifyTier(info.bestDiv, s);
-            if (!info.completed) {
+            if (!info.completed && !info.ignored) {
                 res.maxRuneshapeDiv = (std::max)(res.maxRuneshapeDiv, info.bestDiv);
-            }
-
-            int ov = 0;
-            if (auto oit = ManualOverrides.find(info.entityId); oit != ManualOverrides.end()) {
-                ov = oit->second;
-            }
-            if (info.completed) {
-                info.isValuable = false;
-            } else if (ov > 0) {
-                info.isValuable = true;
-            } else if (ov < 0) {
-                info.isValuable = false;
-            } else {
-                info.isValuable = (info.bestDiv >= s.MinTargetRuneshapeDiv);
+                info.isValuable = info.forced || res.stacking || info.bestDiv >= s.MinTargetRuneshapeDiv;
             }
             if (info.isValuable) {
                 res.sumValuableRsDiv += info.bestDiv;
@@ -985,15 +1136,35 @@ private:
             res.runeshapes.push_back(std::move(info));
         }
 
-        std::sort(res.runeshapes.begin(), res.runeshapes.end(), [](const RuneshapeInfo& a, const RuneshapeInfo& b) {
+        std::sort(res.runeshapes.begin(), res.runeshapes.end(), [&](const RuneshapeInfo& a, const RuneshapeInfo& b) {
             if (a.completed != b.completed) return !a.completed;
+            if (a.ignored != b.ignored) return !a.ignored;
+            if (a.forced != b.forced) return a.forced;
+            if (res.stacking) {
+                if (a.opulence != b.opulence) return a.opulence;
+                if (a.propagationCount != b.propagationCount) return a.propagationCount > b.propagationCount;
+                if (a.comboWeight != b.comboWeight) return a.comboWeight > b.comboWeight;
+                if (a.propagatingRare != b.propagatingRare) return a.propagatingRare;
+                if (a.holeCount != b.holeCount) return a.holeCount < b.holeCount;
+            }
             if (a.bestDiv != b.bestDiv) return a.bestDiv > b.bestDiv;
             return a.distFromStart < b.distFromStart;
         });
 
+        if (!res.hasExpedition) {
+            m_lastPlan = std::move(res);
+            return;
+        }
+
         // 2. Collect targets
         for (const auto& [id, tp] : m_cachedTargets) {
-            if (tp.opened) continue;
+            if (tp.opened || res.stacking) continue;
+            if (m_previousDetonators.size() > 1) {
+                const float distance = Dist2D(tp.gridX, tp.gridY, res.startX, res.startY);
+                if (std::any_of(m_previousDetonators.begin(), m_previousDetonators.end(), [&](const auto& det) {
+                    return Dist2D(tp.gridX, tp.gridY, det.gridX, det.gridY) < distance;
+                })) continue;
+            }
             TargetPoint copy = tp;
             copy.weight = WeightForKind(copy.kind, s);
             switch (copy.kind) {
@@ -1009,8 +1180,17 @@ private:
             res.targets.push_back(std::move(copy));
         }
 
-        // 3. Build & optimize chain
-        BuildRouteInternal(res, s, walkGrid);
+        // The SDK owns the terrain handle. Copy its immutable bytes only once
+        // per grid so changing areas cannot invalidate a running search.
+        if (canPlan && (!res.targets.empty() || !res.runeshapes.empty())) {
+            WalkGridView view{};
+            if (walkGrid.Valid()) {
+                if (!m_grid) m_grid = std::make_shared<const std::vector<uint8_t>>(
+                    walkGrid.data, walkGrid.data + walkGrid.sizeBytes);
+                view = {m_grid->data(), walkGrid.w, walkGrid.h, m_grid->size()};
+            }
+            m_nextSearch = SearchJob{s, view, m_grid};
+        }
 
         m_lastPlan = std::move(res);
     }
@@ -1026,7 +1206,8 @@ private:
         float x = 0.0f, y = 0.0f, z = 0.0f;
     };
 
-    static void BuildRouteInternal(PlanResult& res, const PlannerSettings& s, const WalkGridView& walkGrid) {
+    static void BuildRouteInternal(PlanResult& res, const PlannerSettings& s, const WalkGridView& walkGrid,
+                                   std::stop_token stop) {
         const int maxCharges = res.effective.maxCharges;
         const float maxStep  = res.effective.maxStep;
         const float blastR   = res.effective.blastR;
@@ -1035,53 +1216,27 @@ private:
         std::vector<WeightedObj> objs;
         std::vector<int> valuableRsIndices;
 
-        bool anyValuableRs = false;
-        for (const auto& rs : res.runeshapes) {
-            if (!rs.hasCoords || rs.completed) continue;
-            if (Dist2D(res.startX, res.startY, rs.gridX, rs.gridY) > maxTotalReach) continue;
-            if (rs.isValuable) {
-                anyValuableRs = true;
-                break;
-            }
-        }
-        int fallbackRsPicked = 0;
+        // MinMapWorthDiv is a map verdict, not a second station threshold.
+        // Price presets never use sockets to override a reward or a manual Skip.
+        const bool onlyStations = res.stacking || s.ActivePreset == RoutePreset::RuneshapeOnly;
         for (int i = 0; i < static_cast<int>(res.runeshapes.size()); ++i) {
             const auto& rs = res.runeshapes[i];
-            if (!rs.hasCoords || rs.completed) continue;
-            // Ignore Runeshapes belonging to another far-away expedition encounter on the same map
-            if (Dist2D(res.startX, res.startY, rs.gridX, rs.gridY) > maxTotalReach) continue;
-
-            if (rs.isValuable || (s.ActivePreset == RoutePreset::RuneshapeOnly && !anyValuableRs && fallbackRsPicked < 2)) {
-                if (!rs.isValuable) ++fallbackRsPicked;
-                WeightedObj wo;
-                wo.x = rs.gridX;
-                wo.y = rs.gridY;
-                wo.z = rs.terrainZ;
-                wo.weight = (std::max)(200.0f, rs.bestDiv * s.RuneshapeDivWeight);
-                wo.runeshapeIdx = i;
-                objs.push_back(wo);
-                valuableRsIndices.push_back(static_cast<int>(objs.size()) - 1);
-            } else if (!res.effective.isGrand && s.ActivePreset != RoutePreset::RuneshapeOnly) {
-                // On normal maps (5 charges, ~3 Runeshapes), give secondary Runeshapes a bonus
-                // so remaining charges try to capture more runes alongside chests.
-                WeightedObj wo;
-                wo.x = rs.gridX;
-                wo.y = rs.gridY;
-                wo.z = rs.terrainZ;
-                wo.weight = 65.0f + rs.bestDiv * 200.0f;
-                wo.runeshapeIdx = i;
-                objs.push_back(wo);
-            }
+            if (!rs.hasCoords || rs.completed || rs.ignored || (!onlyStations && !rs.isValuable)) continue;
+            if (rs.distFromStart > maxTotalReach) continue;
+            WeightedObj wo;
+            wo.x = rs.gridX;
+            wo.y = rs.gridY;
+            wo.z = rs.terrainZ;
+            wo.weight = res.stacking
+                ? 100.f + 40.f * rs.propagationCount + (rs.opulence ? 200.f : 0.f) + (rs.propagatingRare ? 20.f : 0.f)
+                : (std::max)(1.f, rs.bestDiv * s.RuneshapeDivWeight);
+            wo.runeshapeIdx = i;
+            valuableRsIndices.push_back(static_cast<int>(objs.size()));
+            objs.push_back(wo);
         }
+        res.targetingRuneshape = !valuableRsIndices.empty();
 
-        const bool mapIsWorth = (res.maxRuneshapeDiv >= s.MinMapWorthDiv) || (res.totalKarui > 0);
-        // Only force Phase 1 Runeshape detour if user picked RuneshapeOnly OR the map/Runeshape is genuinely profitable
-        const bool useMandatoryPhase1 = (s.ActivePreset == RoutePreset::RuneshapeOnly) ||
-                                        (mapIsWorth && !valuableRsIndices.empty());
-
-        res.targetingRuneshape = useMandatoryPhase1;
-
-        if (s.ActivePreset != RoutePreset::RuneshapeOnly) {
+        if (!onlyStations) {
             for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
                 const auto& t = res.targets[i];
                 if (t.weight <= 0.0f) continue;
@@ -1106,6 +1261,27 @@ private:
 
         if (objs.empty()) return;
 
+        auto recordHit = [&](size_t k) {
+            if (objs[k].runeshapeIdx >= 0) {
+                auto& rs = res.runeshapes[objs[k].runeshapeIdx];
+                rs.inRoute = true;
+                res.totalRouteDiv += rs.bestDiv;
+            } else if (objs[k].targetIdx >= 0) {
+                auto& tp = res.targets[objs[k].targetIdx];
+                tp.inRoute = true;
+                switch (tp.kind) {
+                    case TargetKind::KaruiChest:        ++res.coveredKarui; break;
+                    case TargetKind::RareCurrencyChest: ++res.coveredRareCurr; break;
+                    case TargetKind::WaystoneChest:     ++res.coveredWaystones; break;
+                    case TargetKind::Strongbox:         ++res.coveredStrongbox; break;
+                    case TargetKind::CurrencyChest:     ++res.coveredCurrChests; break;
+                    case TargetKind::Relic:             ++res.coveredRelics; break;
+                    case TargetKind::OtherTarget:       ++res.coveredOther; break;
+                    default: break;
+                }
+            }
+        };
+
         // Build rich candidate circle centers:
         // 1) Each object's center
         // 2) Pair midpoints within 2*blastR
@@ -1119,6 +1295,7 @@ private:
             candidates.push_back({ o.x, o.y, o.z });
         }
         for (size_t i = 0; i < nObj; ++i) {
+            if (stop.stop_requested()) return;
             for (size_t j = i + 1; j < nObj; ++j) {
                 const float dij = Dist2D(objs[i].x, objs[i].y, objs[j].x, objs[j].y);
                 if (dij > 1.0f && dij <= blastR * 1.96f) {
@@ -1138,7 +1315,9 @@ private:
                         candidates.push_back({ mx - nx * h, my - ny * h, mz });
                     }
 
-                    for (size_t k = j + 1; k < nObj; ++k) {
+                    // On dense maps pair intersections already supply cluster
+                    // centers. Bound the cubic centroid pass.
+                    for (size_t k = j + 1; nObj <= 48 && k < nObj; ++k) {
                         if (Dist2D(objs[i].x, objs[i].y, objs[k].x, objs[k].y) <= blastR * 2.0f &&
                             Dist2D(objs[j].x, objs[j].y, objs[k].x, objs[k].y) <= blastR * 2.0f) {
                             candidates.push_back({
@@ -1153,7 +1332,7 @@ private:
         }
         // Edge-clipping ring (0.88 * blastR) + mid ring (0.55 * blastR) around every weighted object
         for (const auto& o : objs) {
-            if (o.weight < 30.0f) continue;
+            if (o.weight < 30.0f && o.runeshapeIdx < 0) continue;
             for (const float scale : { 0.55f, 0.88f }) {
                 const float off = blastR * scale;
                 for (int d = 0; d < 8; ++d) {
@@ -1163,11 +1342,19 @@ private:
             }
         }
 
+        auto clearOfPillars = [&](float x, float y) {
+            if (Dist2D(x, y, res.startX, res.startY) < 6.f) return false;
+            return std::none_of(res.runeshapes.begin(), res.runeshapes.end(), [&](const auto& rs) {
+                return rs.hasCoords && Dist2D(x, y, rs.gridX, rs.gridY) < 5.f;
+            });
+        };
+
         // Deduplicate candidates, snap to safe walkable cells (3-cell clearance),
         // and avoid placing directly on top of Detonator / Runeshape pillars.
         std::vector<Candidate> uniqueCands;
         uniqueCands.reserve(candidates.size());
         for (auto c : candidates) {
+            if (stop.stop_requested()) return;
             if (!walkGrid.SnapWalkable(c.x, c.y, 12)) continue;
             if (res.hasDetonator && Dist2D(c.x, c.y, res.startX, res.startY) < 6.0f) continue;
             bool tooCloseToPillar = false;
@@ -1185,7 +1372,7 @@ private:
                     break;
                 }
             }
-            if (tooCloseToPillar) continue;
+            if (tooCloseToPillar || !clearOfPillars(c.x, c.y)) continue;
             bool dup = false;
             for (const auto& u : uniqueCands) {
                 if (Dist2D(c.x, c.y, u.x, u.y) < 4.0f) {
@@ -1221,19 +1408,21 @@ private:
                 for (size_t k = 0; k < nObj; ++k) {
                     if (!covered[k] && Dist2D(pb.gridX, pb.gridY, objs[k].x, objs[k].y) <= blastR) {
                         covered[k] = true;
-                        if (objs[k].runeshapeIdx >= 0) res.runeshapes[objs[k].runeshapeIdx].inRoute = true;
-                        else if (objs[k].targetIdx >= 0) res.targets[objs[k].targetIdx].inRoute = true;
+                        recordHit(k);
+                        res.totalRouteScore += objs[k].weight;
                     }
                 }
             }
-        } else {
-            walkGrid.SnapWalkable(curX, curY, 10);
         }
 
         const float chainStartX = curX;
         const float chainStartY = curY;
 
         if (remainingCharges <= 0) return;
+        // The beam mutates covered while solving mandatory goals. Replay the
+        // final path from actual placements only, or Phase 1 disappears from
+        // the route badges, node counts, prices and score.
+        const auto placedCoverage = covered;
 
         // Try direct step or angled detour steps around obstacles toward (gx, gy)
         auto findNavigableStepToward = [&](float sx, float sy, float sz,
@@ -1253,7 +1442,7 @@ private:
                     float nx = sx + std::cos(ang) * stepLen;
                     float ny = sy + std::sin(ang) * stepLen;
                     if (!walkGrid.SnapWalkable(nx, ny, 8)) continue;
-                    if (Dist2D(sx, sy, nx, ny) > maxLen) continue;
+                    if (Dist2D(sx, sy, nx, ny) > maxLen || !clearOfPillars(nx, ny)) continue;
                     if (!walkGrid.HasClearPath(sx, sy, nx, ny)) continue;
                     outX = nx;
                     outY = ny;
@@ -1266,8 +1455,8 @@ private:
 
         auto minStepsToCover = [&](float px, float py, float gx, float gy) -> int {
             const float d = Dist2D(px, py, gx, gy);
-            if (d <= blastR * 0.90f) return 0;
-            const float reachDist = (std::max)(0.0f, d - blastR * 0.88f);
+            if (d <= blastR) return 0;
+            const float reachDist = d - blastR;
             return static_cast<int>(std::ceil(reachDist / maxStep));
         };
 
@@ -1279,9 +1468,32 @@ private:
             std::vector<Candidate> steps;
         };
 
-        // Phase 1: Reachable-constrained Beam Search to every valuable Runeshape (only when map is profitable or RuneshapeOnly)
-        if (useMandatoryPhase1) {
-        for (int rsObjIdx : valuableRsIndices) {
+        // Phase 1: approach the priority station first. In stacking mode,
+        // re-rank after each actual hit, including incidental hits and Undo.
+        // Prefer fresh propagating slots and leave large receivers for later.
+        for (size_t next = 0; next < valuableRsIndices.size(); ++next) {
+            if (res.stacking) {
+                uint32_t occupied = 0;
+                for (int k : valuableRsIndices) {
+                    if (covered[k]) occupied |= res.runeshapes[objs[k].runeshapeIdx].propagationMask;
+                }
+                auto rank = [&](int k) {
+                    const auto& rs = res.runeshapes[objs[k].runeshapeIdx];
+                    const int fresh = rs.propagationMask ? std::popcount(rs.propagationMask & ~occupied)
+                                                         : rs.propagationCount;
+                    const float distance = Dist2D(curX, curY, rs.gridX, rs.gridY);
+                    const int cost = (std::max)(1, minStepsToCover(curX, curY, rs.gridX, rs.gridY));
+                    return std::tuple{!covered[k], rs.forced, rs.opulence && (fresh || !rs.propagationMask),
+                                      fresh > 0, static_cast<float>(fresh) / cost, rs.comboWeight,
+                                      rs.propagatingRare, -cost, -rs.holeCount, -distance};
+                };
+                auto first = valuableRsIndices.begin() + next;
+                auto best = std::max_element(first, valuableRsIndices.end(), [&](int a, int b) {
+                    return rank(a) < rank(b);
+                });
+                std::iter_swap(first, best);
+            }
+            const int rsObjIdx = valuableRsIndices[next];
             if (covered[rsObjIdx]) continue;
             const int remBudget = remainingCharges - static_cast<int>(rawSteps.size());
             if (remBudget <= 0) break;
@@ -1289,6 +1501,7 @@ private:
             const auto& goal = objs[rsObjIdx];
             if (minStepsToCover(curX, curY, goal.x, goal.y) > remBudget) continue;
 
+            const bool leadWithOpulence = res.stacking && res.runeshapes[goal.runeshapeIdx].opulence;
             constexpr size_t kGoalBeam = 32;
             std::vector<BeamState> beam(1);
             beam[0].x = curX;
@@ -1304,12 +1517,11 @@ private:
                 nextBeam.reserve(beam.size() * 16);
 
                 for (const auto& st : beam) {
+                    if (stop.stop_requested()) return;
                     if (st.covered[rsObjIdx]) {
                         finished.push_back(st);
                         continue;
                     }
-                    const float dGoal = Dist2D(st.x, st.y, goal.x, goal.y);
-
                     for (const auto& c : candidates) {
                         const float dStep = Dist2D(st.x, st.y, c.x, c.y);
                         if (dStep < 4.0f || dStep > maxStep) continue;
@@ -1328,6 +1540,7 @@ private:
                             }
                         }
                         if (gain <= 0.0f && !nxt.covered[rsObjIdx]) continue;
+                        if (leadWithOpulence && !nxt.covered[rsObjIdx]) gain = -gain;
 
                         nxt.score += gain;
                         nxt.steps.push_back(c);
@@ -1350,6 +1563,7 @@ private:
                                     gain += objs[k].weight;
                                 }
                             }
+                            if (leadWithOpulence && !nxt.covered[rsObjIdx]) gain = -gain;
                             nxt.score += gain;
                             nxt.steps.push_back({ nx, ny, nz });
                             nxt.heuristic = nxt.score - 0.10f * Dist2D(nx, ny, goal.x, goal.y);
@@ -1359,11 +1573,14 @@ private:
                     }
                 }
 
-                if (nextBeam.empty()) break;
-                std::sort(nextBeam.begin(), nextBeam.end(), [](const BeamState& a, const BeamState& b) {
-                    return a.heuristic > b.heuristic;
-                });
-                if (nextBeam.size() > kGoalBeam) nextBeam.resize(kGoalBeam);
+                // Stop at the first successful depth. Previously a detour for
+                // low-value loot could consume the entire placement budget.
+                if (!finished.empty() || nextBeam.empty()) break;
+                if (nextBeam.size() > kGoalBeam) {
+                    std::partial_sort(nextBeam.begin(), nextBeam.begin() + kGoalBeam, nextBeam.end(),
+                        [](const auto& a, const auto& b) { return a.heuristic > b.heuristic; });
+                    nextBeam.resize(kGoalBeam);
+                }
                 beam = std::move(nextBeam);
             }
 
@@ -1386,11 +1603,10 @@ private:
                 }
             }
         }
-        }
 
         // Phase 2: Beam Search for remaining charges (maximize total weight)
         const int remCharges = remainingCharges - static_cast<int>(rawSteps.size());
-        if (remCharges > 0) {
+        if (remCharges > 0 && !onlyStations) {
             constexpr size_t kBeamWidth = 48;
             std::vector<BeamState> beam(1);
             beam[0].x = curX;
@@ -1403,6 +1619,7 @@ private:
                 nextBeam.reserve(beam.size() * 14);
 
                 for (const auto& st : beam) {
+                    if (stop.stop_requested()) return;
                     bool anyLocal = false;
                     for (const auto& c : candidates) {
                         const float d = Dist2D(st.x, st.y, c.x, c.y);
@@ -1478,16 +1695,18 @@ private:
                 }
 
                 if (nextBeam.empty()) break;
-                std::sort(nextBeam.begin(), nextBeam.end(), [](const BeamState& a, const BeamState& b) {
-                    return a.heuristic > b.heuristic;
-                });
-                if (nextBeam.size() > kBeamWidth) nextBeam.resize(kBeamWidth);
+                if (nextBeam.size() > kBeamWidth) {
+                    std::partial_sort(nextBeam.begin(), nextBeam.begin() + kBeamWidth, nextBeam.end(),
+                        [](const auto& a, const auto& b) { return a.heuristic > b.heuristic; });
+                    nextBeam.resize(kBeamWidth);
+                }
                 beam = std::move(nextBeam);
             }
 
             if (!beam.empty()) {
                 const BeamState* best = &beam[0];
                 for (const auto& st : beam) {
+                    if (stop.stop_requested()) return;
                     if (st.score > best->score + 0.01f ||
                         (std::fabs(st.score - best->score) <= 0.01f && st.steps.size() < best->steps.size())) {
                         best = &st;
@@ -1499,6 +1718,19 @@ private:
             }
         }
 
+        // A failed bridge towards an unreachable target is not a placement.
+        while (!rawSteps.empty()) {
+            const auto& tail = rawSteps.back();
+            bool useful = false;
+            for (size_t k = 0; k < nObj && !useful; ++k) {
+                if (placedCoverage[k] || Dist2D(tail.x, tail.y, objs[k].x, objs[k].y) > blastR) continue;
+                useful = std::none_of(rawSteps.begin(), rawSteps.end() - 1, [&](const auto& step) {
+                    return Dist2D(step.x, step.y, objs[k].x, objs[k].y) <= blastR;
+                });
+            }
+            if (useful) break;
+            rawSteps.pop_back();
+        }
         if (rawSteps.empty()) return;
 
         // Phase 3: Forward-shift optimization!
@@ -1507,7 +1739,7 @@ private:
         // and keeping distance to the previous step <= maxStep.
         std::vector<std::vector<size_t>> assigned(rawSteps.size());
         {
-            std::vector<bool> tmpCov(nObj, false);
+            auto tmpCov = placedCoverage;
             for (size_t i = 0; i < rawSteps.size(); ++i) {
                 for (size_t k = 0; k < nObj; ++k) {
                     if (!tmpCov[k] && Dist2D(rawSteps[i].x, rawSteps[i].y, objs[k].x, objs[k].y) <= blastR) {
@@ -1532,7 +1764,7 @@ private:
                 if (assigned[i].empty()) {
                     float mx = 0.5f * (prevX + nextX);
                     float my = 0.5f * (prevY + nextY);
-                    if (walkGrid.SnapWalkable(mx, my, 8) &&
+                    if (walkGrid.SnapWalkable(mx, my, 8) && clearOfPillars(mx, my) &&
                         Dist2D(prevX, prevY, mx, my) <= maxStep * 0.97f &&
                         Dist2D(mx, my, nextX, nextY) <= maxStep * 0.97f &&
                         walkGrid.HasClearPath(prevX, prevY, mx, my) &&
@@ -1551,7 +1783,8 @@ private:
 
                     bool ok = (Dist2D(prevX, prevY, tx, ty) <= maxStep * 0.97f) &&
                               (Dist2D(tx, ty, nextX, nextY) >= minSep) &&
-                              walkGrid.IsWalkableF(tx, ty) &&
+                              clearOfPillars(tx, ty) &&
+                              walkGrid.IsSafePlacement(static_cast<int>(std::lround(tx)), static_cast<int>(std::lround(ty))) &&
                               walkGrid.HasClearPath(prevX, prevY, tx, ty) &&
                               walkGrid.HasClearPath(tx, ty, nextX, nextY);
                     if (ok) {
@@ -1578,7 +1811,7 @@ private:
             for (size_t k = 0; k < nObj; ++k) {
                 if (Dist2D(rawSteps[i].x, rawSteps[i].y, objs[k].x, objs[k].y) <= blastR) {
                     // Check if any previous step already covered it or if this step is truly needed
-                    bool already = false;
+                    bool already = placedCoverage[k];
                     for (size_t p = 0; p < i; ++p) {
                         if (Dist2D(rawSteps[p].x, rawSteps[p].y, objs[k].x, objs[k].y) <= blastR) {
                             already = true;
@@ -1601,7 +1834,7 @@ private:
         }
 
         // Materialize final RouteNodes & coverage stats (numbered after alreadyPlaced)
-        std::vector<bool> finalCov = covered;
+        auto finalCov = placedCoverage;
         float prevX = chainStartX;
         float prevY = chainStartY;
         for (size_t i = 0; i < rawSteps.size(); ++i) {
@@ -1619,25 +1852,8 @@ private:
                     finalCov[k] = true;
                     node.stepScore += objs[k].weight;
                     ++node.coveredCount;
-                    if (objs[k].runeshapeIdx >= 0) {
-                        auto& rs = res.runeshapes[objs[k].runeshapeIdx];
-                        rs.inRoute = true;
-                        res.totalRouteDiv += rs.bestDiv;
-                        node.hitsValuableRuneshape = true;
-                    } else if (objs[k].targetIdx >= 0) {
-                        auto& tp = res.targets[objs[k].targetIdx];
-                        tp.inRoute = true;
-                        switch (tp.kind) {
-                            case TargetKind::KaruiChest:        ++res.coveredKarui; break;
-                            case TargetKind::RareCurrencyChest: ++res.coveredRareCurr; break;
-                            case TargetKind::WaystoneChest:     ++res.coveredWaystones; break;
-                            case TargetKind::Strongbox:         ++res.coveredStrongbox; break;
-                            case TargetKind::CurrencyChest:     ++res.coveredCurrChests; break;
-                            case TargetKind::Relic:             ++res.coveredRelics; break;
-                            case TargetKind::OtherTarget:       ++res.coveredOther; break;
-                            default: break;
-                        }
-                    }
+                    recordHit(k);
+                    node.hitsValuableRuneshape |= objs[k].runeshapeIdx >= 0;
                 }
             }
             res.totalRouteScore += node.stepScore;

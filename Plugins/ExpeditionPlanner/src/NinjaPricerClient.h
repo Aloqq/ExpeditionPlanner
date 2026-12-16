@@ -71,6 +71,8 @@ public:
         }
     }
 
+    uint64_t Revision() const { return m_revision.load(); }
+
     StatusInfo GetStatus() const {
         std::lock_guard<std::mutex> lk(m_mutex);
         StatusInfo s;
@@ -389,6 +391,7 @@ private:
             m_chaosPerDiv = chaosPerDiv;
             m_exaltPerDiv = exaltPerDiv;
             m_loaded      = true;
+            ++m_revision;
         }
         m_catsOk     = catsOk;
         m_catsFailed = catsFailed;
@@ -396,6 +399,7 @@ private:
         m_lastError  = (catsOk > 0) ? std::string() : lastErr;
     }
 
+    std::atomic<uint64_t> m_revision{0};
     mutable std::mutex                     m_mutex;
     std::thread                            m_worker;
     std::atomic<bool>                      m_stopRequested{ false };

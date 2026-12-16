@@ -11,7 +11,8 @@
 enum class RoutePreset : int {
     Auto = 0,
     RuneshapeOnly = 1,
-    RuneshapeCurrencyWaystone = 2
+    RuneshapeCurrencyWaystone = 2,
+    RuneStacking = 3
 };
 
 struct ExpeditionModeProfile {
@@ -163,7 +164,7 @@ struct PlannerSettings {
         getFloat("RuneshapeDivWeight", RuneshapeDivWeight);
         if (const auto* v = root.Get("ActivePreset")) {
             const int pval = v->AsInt(0);
-            if (pval >= 0 && pval <= 2) ActivePreset = static_cast<RoutePreset>(pval);
+            if (pval >= 0 && pval <= static_cast<int>(RoutePreset::RuneStacking)) ActivePreset = static_cast<RoutePreset>(pval);
         }
 
         getBool("ShowOverlayWindow", ShowOverlayWindow);

@@ -52,7 +52,8 @@ public:
     }
 
     void OnDisable() override {
-        m_walkable.Reset();
+        ResetEncounter();
+        m_analyzer.Shutdown();
         ReleaseCurrencyTextures();
         m_rsWindowAddr = 0;
         m_rsListAddr   = 0;
@@ -124,6 +125,7 @@ public:
 
         const LabelColumn colNinja({ I18n::Tr("set_league") });
         colNinja.Row(I18n::Tr("set_league"));
+        ImGui::BeginDisabled(st.loading);
         if (ImGui::Combo("##league", &curLeagueIdx, leaguePtrs.data(), static_cast<int>(leaguePtrs.size()))) {
             m_settings.League = leagueOptions[curLeagueIdx];
             m_ninja.StartOrRefresh(m_settings.League);
@@ -134,6 +136,7 @@ public:
             m_ninja.StartOrRefresh(m_settings.League);
             m_analyzer.InvalidateRoute();
         }
+        ImGui::EndDisabled();
         EndCard();
 
         ImGui::Spacing();
@@ -170,7 +173,7 @@ public:
                             I18n::Tr("set_auto_calc_tip"));
         routeDirty |= Check(I18n::Tr("set_auto_mods"), "autoMods", &m_settings.AutoApplyMapMods,
                             I18n::Tr("set_auto_mods_tip"));
-        Check(I18n::Tr("set_include_sleeping"), "includeSleeping", &m_settings.IncludeSleeping,
+        routeDirty |= Check(I18n::Tr("set_include_sleeping"), "includeSleeping", &m_settings.IncludeSleeping,
               I18n::Tr("set_include_sleeping_tip"));
 
         if (Disclosure(I18n::Tr("set_manual_adv"), "##manual_chain", &m_manualChainOpen)) {
@@ -255,7 +258,8 @@ public:
     }
 
     void DrawUI() override {
-        if (!ctx()->Game.IsInGame()) {
+        if (!ctx()->Game.IsInGame() || ctx()->Game.IsTownOrHideout()) {
+            ResetEncounter();
             SetSleepingScan(false);
             SetWantsInput(false);
             return;
@@ -272,35 +276,41 @@ public:
             m_hotkeyWasDown = down;
         }
 
-        const PluginSDK::Snapshot snap = ctx()->Game.GetSnapshot();
-        if (snap.State != PluginSDK::GameState::InGame || snap.IsTown || snap.IsHideout) {
-            SetSleepingScan(false);
-            SetWantsInput(false);
-            return;
-        }
-
         SetSleepingScan(m_settings.IncludeSleeping);
+        const auto now = std::chrono::steady_clock::now();
+        const auto area = ctx()->Game.GetAreaChangeCounter();
+        if (m_snapshot && area != m_snapshot->AreaChangeCounter) ResetEncounter();
 
-        auto currentWalk = ctx()->Terrain.GetWalkableGrid();
-        if (currentWalk.Data() != m_walkable.Data()) {
-            m_walkable = std::move(currentWalk);
-        }
-        ExpRouter::WalkGridView walkView;
-        if (m_walkable.Valid()) {
-            walkView.data      = m_walkable.Data();
-            walkView.w         = m_walkable.Width();
-            walkView.h         = m_walkable.Height();
-            walkView.sizeBytes = m_walkable.SizeBytes();
-        }
-
-        const auto& plan = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, walkView, false);
-        if (m_analyzer.PlanVersion() != m_lastLoggedVersion ||
-            plan.placedBombs.size() != m_lastLoggedBombs) {
-            m_lastLoggedVersion = m_analyzer.PlanVersion();
-            m_lastLoggedBombs   = plan.placedBombs.size();
-            if (plan.hasExpedition) {
-                WriteDebugLog(plan);
+        // GetSnapshot enumerates/materializes every entity. Keep the rendering
+        // frame rate independent of snapshot, component and price refreshes.
+        if (!m_snapshot || now >= m_nextScan || m_analyzer.NeedsUpdate()) {
+            auto snap = ctx()->Game.GetSnapshot();
+            if (snap.State != PluginSDK::GameState::InGame || snap.IsTown || snap.IsHideout) {
+                ResetEncounter();
+                SetSleepingScan(false);
+                SetWantsInput(false);
+                return;
             }
+            if (!m_walkable.Valid()) m_walkable = ctx()->Terrain.GetWalkableGrid();
+            const ExpRouter::WalkGridView view{m_walkable.Data(), m_walkable.Width(),
+                                               m_walkable.Height(), m_walkable.SizeBytes()};
+            const auto& current = m_analyzer.Update(snap, ctx(), m_ninja, m_settings, view, false, m_showDiagEntities || m_logRequested);
+            m_nextScan = now + std::chrono::milliseconds(current.canPlan ? 80 : 250);
+            snap.Entities.clear();
+            m_snapshot = std::move(snap);
+        }
+        m_analyzer.PollRoute();
+        const auto& plan = m_analyzer.LastPlan();
+        const auto& snap = *m_snapshot;
+        if (plan.hasExpedition && !m_analyzer.Searching() &&
+            (m_logRequested || (m_showDiagEntities && m_analyzer.PlanVersion() != m_lastLoggedVersion && now >= m_nextLog))) {
+            m_logRequested = false;
+            m_lastLoggedVersion = m_analyzer.PlanVersion();
+            m_nextLog = now + std::chrono::seconds(2);
+            WriteDebugLog(plan);
+        }
+        if (m_settings.HighlightRuneshapePanel && !plan.runeshapes.empty()) {
+            if (auto* bg = ImGui::GetBackgroundDrawList()) DrawRuneshapePanelPrices(bg);
         }
         if (!plan.hasExpedition) {
             SetWantsInput(false);
@@ -314,14 +324,13 @@ public:
 
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         if (bg) {
-            if (m_settings.DrawRouteOnLargeMap && snap.LargeMap.IsVisible) {
+            if (m_settings.DrawRouteOnLargeMap && ctx()->Render.GetLargeMapTransform().IsVisible) {
                 DrawLargeMapOverlay(bg, snap, plan);
             }
-            if (m_settings.DrawRouteInWorld) {
+            // Sleeping entities and a previous chain are never evidence that
+            // the player is currently placing a charge.
+            if (m_settings.DrawRouteInWorld && plan.canPlan && plan.hasIndicator) {
                 DrawWorldOverlay(bg, plan);
-            }
-            if (m_settings.HighlightRuneshapePanel) {
-                DrawRuneshapePanelPrices(bg);
             }
         }
 
@@ -344,8 +353,24 @@ private:
     bool     m_manualChainOpen    = false;
     uint64_t m_lastAutoShownArea  = 0xFFFFFFFFFFFFFFFFull;
     uint64_t m_lastLoggedVersion  = 0;
-    size_t   m_lastLoggedBombs    = 0;
+    std::optional<PluginSDK::Snapshot> m_snapshot;
+    std::chrono::steady_clock::time_point m_nextScan{}, m_nextLog{};
+
+    void ResetEncounter() {
+        if (!m_snapshot) return;
+        m_snapshot.reset();
+        m_analyzer.ResetArea(0);
+        m_walkable.Reset();
+        m_lastAutoShownArea = ~uint64_t{0};
+        m_rsWindowAddr = m_rsListAddr = 0;
+        m_rsScan = {};
+        m_panelRows.clear();
+        m_panelList = 0;
+        m_logRequested = false;
+        m_lastRsDiscover = {};
+    }
     bool     m_showDiagEntities   = false;
+    bool     m_logRequested       = false;
 
     // In-game "Runeshape Combinations" UI panel overlay cache
     struct CurrencyTex {
@@ -486,105 +511,127 @@ private:
         return false;
     }
 
+    struct PanelScan {
+        uintptr_t root = 0, window = 0;
+        size_t head = 0;
+        std::vector<uintptr_t> queue;
+        std::unordered_set<uintptr_t> seen;
+
+        void Begin(uintptr_t node) {
+            head = 0;
+            queue = {node};
+            seen.clear();
+            seen.insert(node);
+        }
+    };
+    PanelScan m_rsScan;
+
+    // Both discovery passes used to walk up to 20,000 host UI nodes in one
+    // DrawUI call. Resume the same traversal on later frames instead.
     uintptr_t FindRuneshapeList() {
+        using namespace std::chrono;
+        const auto now = steady_clock::now();
         if (m_rsListAddr) {
-            for (uintptr_t row : ctx()->Ui.GetChildren(m_rsListAddr)) {
-                if (GetRsRowLabel(row)) return m_rsListAddr;
-            }
-            m_rsListAddr   = 0;
-            m_rsWindowAddr = 0;
+            if (ctx()->Ui.IsVisible(m_rsWindowAddr) && ctx()->Ui.IsVisible(m_rsListAddr))
+                return m_rsListAddr;
+            m_rsWindowAddr = m_rsListAddr = 0;
+            m_lastRsDiscover = {};
         }
-
-        const auto now = std::chrono::steady_clock::now();
-        if ((now - m_lastRsDiscover) < std::chrono::milliseconds(1500)) return 0;
-        if (ctx()->Runeshape.Runeshapes().empty()) return 0;
-        m_lastRsDiscover = now;
-
-        const uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
-        if (!hudRoot) return 0;
-        const uintptr_t urs = ctx()->Ui.Read(hudRoot).ParentAddress;
-        if (!urs) return 0;
-
-        RefreshRsTexts();
-
-        // Bounded visible-only BFS for the panel title
-        uintptr_t titleAddr = 0;
-        {
-            std::vector<uintptr_t> q{ urs };
-            std::unordered_set<uintptr_t> seen;
-            for (size_t head = 0; head < q.size() && seen.size() < 12000; ++head) {
-                const uintptr_t node = q[head];
-                if (!node || !seen.insert(node).second) continue;
-                const std::string id = ctx()->Ui.GetStringId(node);
-                if (!id.empty() && NinjaRuneshape::TitleMatches(id, m_rsTitles)) {
-                    titleAddr = node;
-                    break;
+        auto& scan = m_rsScan;
+        if (!scan.root) {
+            if (now - m_lastRsDiscover < milliseconds(800)) return 0;
+            m_lastRsDiscover = now;
+            const auto hud = ctx()->Ui.GetUiRoot();
+            if (!hud) return 0;
+            scan.root = ctx()->Ui.Read(hud).ParentAddress;
+            if (!scan.root) return 0;
+            RefreshRsTexts();
+            scan.Begin(scan.root);
+        }
+        const auto deadline = now + milliseconds(2);
+        for (int n = 0; n < 128 && scan.head < scan.queue.size(); ++n) {
+            if (steady_clock::now() >= deadline) return 0;
+            const auto node = scan.queue[scan.head++];
+            if (node != scan.root && !ctx()->Ui.IsVisible(node)) continue;
+            const auto id = ctx()->Ui.GetStringId(node);
+            if (!scan.window && !id.empty() && NinjaRuneshape::TitleMatches(id, m_rsTitles)) {
+                scan.window = node;
+                for (int i = 0; i < 16; ++i) {
+                    const auto parent = ctx()->Ui.Read(scan.window).ParentAddress;
+                    if (!parent || parent == scan.root) break;
+                    scan.window = parent;
                 }
-                if (node == urs || ctx()->Ui.IsVisible(node)) {
-                    for (uintptr_t c : ctx()->Ui.GetChildren(node)) {
-                        if (c) q.push_back(c);
+                scan.Begin(scan.window);
+                continue;
+            }
+            if (scan.window && !id.empty()) {
+                int qty = 0;
+                std::string name;
+                if (NinjaRuneshape::ParseReward(id, m_rsTitles, m_rsTemplates, qty, name)) {
+                    const auto row = ctx()->Ui.Read(node).ParentAddress;
+                    const auto list = row ? ctx()->Ui.Read(row).ParentAddress : 0;
+                    if (list && RsRowHasSymbol(row) && ctx()->Ui.IsVisible(scan.window)) {
+                        m_rsWindowAddr = scan.window;
+                        m_rsListAddr = list;
+                        scan = {};
+                        return list;
                     }
                 }
             }
-        }
-        if (!titleAddr) return 0;
-
-        uintptr_t window = titleAddr;
-        for (int i = 0; i < 16; ++i) {
-            const uintptr_t p = ctx()->Ui.Read(window).ParentAddress;
-            if (p == urs || p == 0) break;
-            window = p;
-        }
-
-        uintptr_t anyLabel = 0;
-        {
-            std::vector<uintptr_t> q{ window };
-            std::unordered_set<uintptr_t> seen;
-            for (size_t head = 0; head < q.size() && seen.size() < 8000; ++head) {
-                const uintptr_t node = q[head];
-                if (!node || !seen.insert(node).second) continue;
-                const std::string id = ctx()->Ui.GetStringId(node);
-                if (!id.empty()) {
-                    int qty = 0;
-                    std::string name;
-                    if (NinjaRuneshape::ParseReward(id, m_rsTitles, m_rsTemplates, qty, name) &&
-                        RsRowHasSymbol(ctx()->Ui.Read(node).ParentAddress)) {
-                        anyLabel = node;
-                        break;
-                    }
-                }
-                for (uintptr_t c : ctx()->Ui.GetChildren(node)) {
-                    if (c) q.push_back(c);
-                }
+            for (const auto child : ctx()->Ui.GetChildren(node)) {
+                if (scan.queue.size() >= (scan.window ? 8000u : 12000u)) break;
+                if (child && scan.seen.insert(child).second) scan.queue.push_back(child);
             }
         }
-        if (!anyLabel) return 0;
-        const uintptr_t row  = ctx()->Ui.Read(anyLabel).ParentAddress;
-        const uintptr_t list = row ? ctx()->Ui.Read(row).ParentAddress : 0;
-        if (!list) return 0;
-        m_rsWindowAddr = window;
-        m_rsListAddr   = list;
-        return list;
+        if (scan.head == scan.queue.size()) {
+            scan = {};
+            m_lastRsDiscover = now;
+        }
+        return 0;
     }
 
     void DrawRuneshapePanelPrices(ImDrawList* dl) {
         if (m_analyzer.CurrentAreaCounter() != m_rsAreaCounter) {
             m_rsAreaCounter = m_analyzer.CurrentAreaCounter();
+            m_rsScan = {};
+            m_lastRsDiscover = {};
             m_rsWindowAddr  = 0;
             m_rsListAddr    = 0;
         }
         const uintptr_t listAddr = FindRuneshapeList();
-        if (!listAddr || !m_rsWindowAddr || !ctx()->Ui.IsVisible(m_rsWindowAddr)) return;
+        if (!listAddr) {
+            m_panelRows.clear();
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= m_nextPanelRead || m_panelVersion != m_analyzer.PlanVersion() || m_panelList != listAddr) {
+            m_nextPanelRead = now + std::chrono::milliseconds(120);
+            m_panelVersion = m_analyzer.PlanVersion();
+            m_panelList = listAddr;
+            ReadPanelRows(listAddr);
+        }
+        if (!m_panelRows.empty()) DrawPanelRows(dl, m_panelRows, m_bestRow);
+    }
 
-        struct RowItem {
-            float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
-            float totalDiv   = 0.0f;
-            float totalEx    = 0.0f;
-            float totalChaos = 0.0f;
-            bool  priced     = false;
-        };
-        std::vector<RowItem> rows;
-        int bestIdx = -1;
+    struct RowItem {
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        float totalDiv   = 0.0f;
+        float totalEx    = 0.0f;
+        float totalChaos = 0.0f;
+        bool  priced     = false;
+    };
+    std::vector<RowItem> m_panelRows;
+    int m_bestRow = -1;
+    uintptr_t m_panelList = 0;
+    uint64_t m_panelVersion = 0;
+    std::chrono::steady_clock::time_point m_nextPanelRead{};
+
+    void ReadPanelRows(uintptr_t listAddr) {
+        auto& rows = m_panelRows;
+        rows.clear();
+        m_bestRow = -1;
+        const auto& plan = m_analyzer.LastPlan();
+        const ExpRouter::PricedReward* bestRecipe = nullptr;
         float bestDiv = 0.0f;
 
         RefreshRsTexts();
@@ -592,6 +639,7 @@ private:
         const float exaltPerDiv = m_ninja.ExaltPerDiv(ctx());
 
         for (uintptr_t row : ctx()->Ui.GetChildren(listAddr)) {
+            if (rows.size() >= 64) break;
             if (!row || !ctx()->Ui.IsVisible(row)) continue;
             const uintptr_t lbl = GetRsRowLabel(row);
             if (!lbl) continue;
@@ -613,15 +661,36 @@ private:
                     ? (lk.unitChaos * static_cast<float>(qty))
                     : (item.totalDiv * chaosPerDiv);
                 item.totalEx    = (exaltPerDiv > 0.0f) ? (item.totalDiv * exaltPerDiv) : 0.0f;
-                if (item.totalDiv > bestDiv) {
+                if (!plan.stacking && item.totalDiv > bestDiv) {
                     bestDiv = item.totalDiv;
-                    bestIdx = static_cast<int>(rows.size());
+                    m_bestRow = static_cast<int>(rows.size());
+                }
+            }
+            if (plan.stacking) {
+                // A price-only BEST badge conflicts with the selected preset.
+                // Only recommend unambiguous rows that match a resolved recipe.
+                const ExpRouter::PricedReward* match = nullptr;
+                bool ambiguous = false;
+                for (const auto& rs : plan.runeshapes) {
+                    if (rs.completed || rs.ignored) continue;
+                    for (const auto& reward : rs.rewards) {
+                        if (reward.count != qty || reward.name != name) continue;
+                        if (match && (match->propagatingRunes != reward.propagatingRunes ||
+                                      match->comboWeight != reward.comboWeight)) ambiguous = true;
+                        match = &reward;
+                    }
+                }
+                if (!ambiguous && match && (!bestRecipe || ExpRouter::BetterRecipe(*match, *bestRecipe, true))) {
+                    bestRecipe = match;
+                    m_bestRow = static_cast<int>(rows.size());
                 }
             }
             rows.push_back(std::move(item));
         }
+        if (rows.empty()) m_rsWindowAddr = m_rsListAddr = 0;
+    }
 
-        if (rows.empty()) return;
+    void DrawPanelRows(ImDrawList* dl, const std::vector<RowItem>& rows, int bestIdx) {
 
         // Align all price pills into one clean vertical column to the right of the rows
         float colX = 0.0f;
@@ -638,7 +707,7 @@ private:
 
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& r = rows[i];
-            const bool isBest = (i == bestIdx && bestDiv > 0.0f);
+            const bool isBest = i == bestIdx;
 
             if (isBest) {
                 // Soft emerald glow + crisp border + left accent bar on the winning row
@@ -809,11 +878,17 @@ private:
         ImGui::SetNextWindowSize(ImVec2(440.0f, 440.0f), ImGuiCond_FirstUseEver);
 
         bool open = m_settings.ShowOverlayWindow;
-        const bool visible = ImGui::Begin("Expedition Planner###ExpPlannerWin", &open, ImGuiWindowFlags_NoCollapse);
+        // Keep the native collapse/restore button immediately beside Close,
+        // even if the host theme normally hides window menu buttons.
+        auto& menuPosition = ImGui::GetStyle().WindowMenuButtonPosition;
+        const auto savedPosition = menuPosition;
+        menuPosition = ImGuiDir_Right;
+        const bool visible = ImGui::Begin("Expedition Planner###ExpPlannerWin", &open);
+        menuPosition = savedPosition;
         m_settings.ShowOverlayWindow = open;
 
         const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByPopup);
-        SetWantsInput(hovered);
+        SetWantsInput(open && hovered);
 
         if (!visible) {
             ImGui::End();
@@ -833,22 +908,27 @@ private:
         } else {
             ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", I18n::Tr("win_ninja_offline"));
         }
-        ImGui::SameLine();
+        ImGui::BeginDisabled(nst.loading);
         if (ImGui::SmallButton(I18n::TrId("btn_refresh"))) {
             m_ninja.StartOrRefresh(m_settings.League);
             m_analyzer.InvalidateRoute();
         }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::SmallButton(I18n::TrId("btn_recalc"))) {
             m_analyzer.InvalidateRoute();
         }
         ImGui::SameLine();
         if (ImGui::SmallButton(I18n::TrId("btn_log"))) {
-            WriteDebugLog(plan);
+            if (m_showDiagEntities) WriteDebugLog(plan);
+            else {
+                m_logRequested = true;
+                m_analyzer.InvalidateRoute();
+            }
         }
 
-        // Map-level Profit Verdict Banner (FARM vs SKIP)
-        {
+        // The price verdict would label good propagation chains as SKIP.
+        if (!plan.stacking) {
             const float potentialDiv = (std::max)(plan.sumValuableRsDiv, plan.maxRuneshapeDiv);
             const float chaosPerDiv  = m_ninja.ChaosPerDiv(ctx());
             const float potentialC   = potentialDiv * chaosPerDiv;
@@ -885,11 +965,14 @@ private:
             }
             if (active) ImGui::PopStyleColor();
         };
-        presetBtn(RoutePreset::Auto, "preset_auto");
+        presetBtn(RoutePreset::Auto, I18n::Key("preset_auto"));
         ImGui::SameLine();
-        presetBtn(RoutePreset::RuneshapeOnly, "preset_rs_only");
-        ImGui::SameLine();
-        presetBtn(RoutePreset::RuneshapeCurrencyWaystone, "preset_rs_curr_way");
+        presetBtn(RoutePreset::RuneshapeOnly, I18n::Key("preset_rs_only"));
+        presetBtn(RoutePreset::RuneStacking, I18n::Key("preset_stack"));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", I18n::Tr("stack_tip"));
+        if (ImGui::GetContentRegionAvail().x > ImGui::CalcTextSize(I18n::Tr("preset_rs_curr_way")).x +
+            ImGui::GetItemRectSize().x + 24.f) ImGui::SameLine();
+        presetBtn(RoutePreset::RuneshapeCurrencyWaystone, I18n::Key("preset_rs_curr_way"));
 
         ImGui::Checkbox(I18n::TrId("win_ground_guide"), &m_settings.DrawRouteInWorld);
         ImGui::SameLine();
@@ -899,7 +982,16 @@ private:
 
         // Route mode banner
         ImGui::Separator();
-        if (plan.targetingRuneshape) {
+        if (m_analyzer.Searching()) {
+            ImGui::TextDisabled("%s", I18n::Tr("win_searching"));
+        } else if (!plan.canPlan) {
+            ImGui::TextDisabled("%s", I18n::Tr("win_preview"));
+        } else if (plan.stacking) {
+            const auto hits = std::count_if(plan.runeshapes.begin(), plan.runeshapes.end(),
+                                            [](const auto& rs) { return rs.inRoute; });
+            const auto modeStr = I18n::TrF("win_stack", {{"count", std::to_string(hits)}});
+            ImGui::TextColored(ImVec4(0.35f, 0.88f, 1.f, 1.f), "%s", modeStr.c_str());
+        } else if (plan.targetingRuneshape) {
             const std::string modeStr = I18n::TrF("win_mode_rs", {
                 { "div", FormatFloat(plan.totalRouteDiv, 2) }
             });
@@ -911,19 +1003,19 @@ private:
         // Effective stats line
         {
             const std::string statsStr = I18n::TrF("win_stats", {
-                { "mode",   I18n::Tr(plan.effective.isGrand ? "win_profile_grand" : "win_profile_normal") },
+                { "mode",   plan.effective.isGrand ? I18n::Tr("win_profile_grand") : I18n::Tr("win_profile_normal") },
                 { "used",   std::to_string(plan.route.size()) },
                 { "max",    std::to_string(plan.effective.maxCharges) },
                 { "placed", std::to_string(plan.placedBombs.size()) },
                 { "step",   FormatFloat(plan.effective.maxStep, 0) },
                 { "rad",    FormatFloat(plan.effective.blastR, 0) },
-                { "det",    I18n::Tr(plan.hasDetonator ? "win_det_yes" : "win_det_no") }
+                { "det",    plan.hasDetonator ? I18n::Tr("win_det_yes") : I18n::Tr("win_det_no") }
             });
             ImGui::TextUnformatted(statsStr.c_str());
         }
 
         // Chest summary line
-        {
+        if (!plan.stacking) {
             const std::string chestStr = I18n::TrF("win_chests", {
                 { "score", FormatFloat(plan.totalRouteScore, 0) },
                 { "k1", std::to_string(plan.coveredKarui) },       { "k2", std::to_string(plan.totalKarui) },
@@ -937,7 +1029,7 @@ private:
 
         ImGui::Separator();
 
-        // Runeshape list sorted by tier & price
+        // Runeshape list in preset priority order
         if (ImGui::BeginChild("##rs_list", ImVec2(0.0f, -28.0f), true)) {
             if (plan.runeshapes.empty()) {
                 ImGui::TextDisabled("%s", I18n::Tr("rs_empty"));
@@ -948,10 +1040,15 @@ private:
                     const ImVec4 tcol = rs.completed ? ImVec4(0.45f, 0.45f, 0.45f, 1.0f) : TierColor(rs.tier);
                     const char* tname = ExpRouter::TierName(rs.tier);
 
-                    ImGui::TextColored(tcol, "[%s]", tname);
+                    if (plan.stacking) {
+                        ImGui::TextColored(rs.opulence ? ImVec4(1.f, 0.8f, 0.15f, 1.f) : ImVec4(0.5f, 0.85f, 1.f, 1.f),
+                                           "[+%d]", rs.propagationCount);
+                    } else ImGui::TextColored(tcol, "[%s]", tname);
                     ImGui::SameLine();
 
                     std::string header = rs.anchorName.empty() ? "Unique" : rs.anchorName;
+                    if (plan.stacking && !rs.rewards.empty() && !rs.rewards.front().propagatingRunes.empty())
+                        header += " -> " + rs.rewards.front().propagatingRunes;
                     header += "  ";
                     if (!rs.bestName.empty()) {
                         header += std::to_string(rs.bestCount) + "x " + rs.bestName;
@@ -970,9 +1067,6 @@ private:
 
                     if (rs.completed) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.45f);
 
-                    const bool nodeOpen = ImGui::TreeNode("##rs_node", "%s  -  %s", header.c_str(), priceBuf);
-
-                    ImGui::SameLine();
                     if (rs.inRoute) {
                         ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.45f, 1.0f), "%s", I18n::Tr("rs_in_route"));
                         ImGui::SameLine();
@@ -982,13 +1076,15 @@ private:
                     if (auto it = m_analyzer.ManualOverrides.find(rs.entityId); it != m_analyzer.ManualOverrides.end()) {
                         ov = it->second;
                     }
-                    const char* ovKey = (ov > 0) ? "ov_force" : ((ov < 0) ? "ov_ignore" : "ov_auto");
+                    const char* ovKey = (ov > 0) ? I18n::Key("ov_force") : ((ov < 0) ? I18n::Key("ov_ignore") : I18n::Key("ov_auto"));
                     if (ImGui::SmallButton(I18n::TrId(ovKey))) {
                         int nextOv = (ov == 0) ? 1 : ((ov > 0) ? -1 : 0);
                         m_analyzer.ManualOverrides[rs.entityId] = nextOv;
                         m_analyzer.InvalidateRoute();
                     }
 
+                    ImGui::SameLine();
+                    const bool nodeOpen = ImGui::TreeNode("##rs_node", "%s  -  %s", header.c_str(), priceBuf);
                     if (nodeOpen) {
                         const std::string det = I18n::TrF("rs_details", {
                             { "dist",  FormatFloat(rs.distFromStart, 0) },
@@ -996,6 +1092,13 @@ private:
                         });
                         ImGui::TextDisabled("%s", det.c_str());
                         for (const auto& rw : rs.rewards) {
+                            if (plan.stacking) {
+                                const auto detail = I18n::TrF("stack_recipe", {
+                                    {"runes", rw.propagatingRunes.empty() ? "-" : rw.propagatingRunes},
+                                    {"weight", std::to_string(rw.comboWeight)}
+                                });
+                                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.f, 1.f), "%s", detail.c_str());
+                            }
                             if (rw.priced) {
                                 ImGui::BulletText("%dx %s - %.2f div (%.0f c)%s",
                                                   rw.count, rw.name.c_str(), rw.totalDiv, rw.totalChaos,
@@ -1037,7 +1140,7 @@ private:
         }
         ImGui::EndChild();
 
-        ImGui::Checkbox(I18n::TrId("diag_paths"), &m_showDiagEntities);
+        if (ImGui::Checkbox(I18n::TrId("diag_paths"), &m_showDiagEntities)) m_analyzer.InvalidateRoute();
         ImGui::SameLine();
         ImGui::Checkbox(I18n::TrId("win_place_debug"), &m_settings.ShowPlacementDebug);
         ImGui::End();
@@ -1118,14 +1221,18 @@ private:
                 if (!toMap(rs.gridX, rs.gridY, rs.terrainZ, pos)) continue;
 
                 const ImU32 tcol = TierColorU32(rs.tier);
-                if (rs.tier == ExpRouter::Tier::Trash && !rs.inRoute) {
+                if (!plan.stacking && rs.tier == ExpRouter::Tier::Trash && !rs.inRoute) {
                     dl->AddCircle(pos, 5.5f, TierColorU32(rs.tier, 140), 0, 1.5f);
                     continue;
                 }
                 dl->AddCircle(pos, 9.0f, tcol, 0, 2.2f);
 
                 char buf[96];
-                if (rs.bestDiv >= 0.01f) {
+                if (plan.stacking) {
+                    const auto& runes = !rs.rewards.empty() && !rs.rewards.front().propagatingRunes.empty()
+                        ? rs.rewards.front().propagatingRunes : rs.anchorName;
+                    std::snprintf(buf, sizeof(buf), "[+%d] %s", rs.propagationCount, runes.c_str());
+                } else if (rs.bestDiv >= 0.01f) {
                     std::snprintf(buf, sizeof(buf), "[%s] %.2fd %s",
                                   ExpRouter::TierName(rs.tier), rs.bestDiv, rs.bestName.c_str());
                 } else {
@@ -1356,8 +1463,10 @@ private:
         }
 
         ImVec2 prevScreen;
-        const float startZ = groundZAt(plan.startX, plan.startY, plan.startZ);
-        bool hasPrev = ctx()->Render.WorldToScreen(plan.startX * conv, plan.startY * conv, startZ,
+        const auto from = plan.placedBombs.empty()
+            ? ExpRouter::PlacedBomb{0, plan.startX, plan.startY, plan.startZ} : plan.placedBombs.back();
+        const float startZ = groundZAt(from.gridX, from.gridY, from.terrainZ);
+        bool hasPrev = ctx()->Render.WorldToScreen(from.gridX * conv, from.gridY * conv, startZ,
                                                    prevScreen.x, prevScreen.y);
         if (hasPrev) {
             dl->AddCircleFilled(prevScreen, 6.0f, IM_COL32(255, 255, 255, 230));
@@ -1406,6 +1515,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.2.5",
+    "1.3.0",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
