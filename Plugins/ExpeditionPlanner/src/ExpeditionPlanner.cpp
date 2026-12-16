@@ -286,10 +286,12 @@ public:
         const auto area = ctx()->Game.GetAreaChangeCounter();
         if (m_snapshot && area != m_snapshot->AreaChangeCounter) ResetEncounter();
 
-        // GetSnapshot enumerates/materializes every entity. Keep the rendering
-        // frame rate independent of snapshot, component and price refreshes.
+        // Discard ground loot before the SDK reads paths and names. The local
+        // player is supplied separately in the snapshot header.
         if (!m_snapshot || now >= m_nextScan || m_analyzer.NeedsUpdate()) {
-            auto snap = ctx()->Game.GetSnapshot();
+            auto snap = ctx()->Game.GetSnapshot(std::nullopt, [](const EntityInfoAbi& e) {
+                return e.is_valid && e.entity_type != PSDK_ENTITY_TYPE_ITEM && e.entity_type != PSDK_ENTITY_TYPE_PLAYER;
+            });
             if (snap.State != PluginSDK::GameState::InGame || snap.IsTown || snap.IsHideout ||
                 snap.AreaChangeCounter != area || !snap.Player.IsValid ||
                 !ctx()->Game.IsInGame() || ctx()->Game.GetAreaChangeCounter() != area) {
@@ -313,9 +315,14 @@ public:
                 SetSleepingScan(false);
                 return;
             }
-            m_nextScan = now + std::chrono::milliseconds(current.canPlan ? 80 : 250);
-            snap.Entities.clear();
+            // Slow host reads must not consume the cooldown and trigger a
+            // fresh enumeration every frame. Release entity buffers first.
+            decltype(snap.Entities){}.swap(snap.Entities);
             m_snapshot = std::move(snap);
+            const auto done = std::chrono::steady_clock::now();
+            const auto cost = std::chrono::duration_cast<std::chrono::milliseconds>(done - now);
+            m_nextScan = done + std::clamp(cost * 3, std::chrono::milliseconds(current.canPlan ? 80 : 250),
+                                            std::chrono::milliseconds(500));
         }
         m_analyzer.PollRoute();
         const auto& plan = m_analyzer.LastPlan();
@@ -327,7 +334,8 @@ public:
             m_nextLog = now + std::chrono::seconds(2);
             WriteDebugLog(plan);
         }
-        if (m_settings.HighlightRuneshapePanel && !plan.runeshapes.empty()) {
+        if (m_settings.HighlightRuneshapePanel && !plan.runeshapes.empty() &&
+            std::chrono::steady_clock::now() - now < std::chrono::milliseconds(8)) {
             if (auto* bg = ImGui::GetBackgroundDrawList()) DrawRuneshapePanelPrices(bg);
         }
         if (!plan.hasExpedition) {
@@ -384,6 +392,7 @@ private:
         m_rsScan = {};
         m_panelRows.clear();
         m_panelList = 0;
+        m_nextPanelProbe = m_nextPanelRead = {};
         m_logRequested = false;
         m_lastRsDiscover = {};
     }
@@ -616,17 +625,24 @@ private:
             m_rsWindowAddr  = 0;
             m_rsListAddr    = 0;
         }
-        const uintptr_t listAddr = FindRuneshapeList();
-        if (!listAddr) {
-            m_panelRows.clear();
-            return;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= m_nextPanelRead || m_panelVersion != m_analyzer.PlanVersion() || m_panelList != listAddr) {
-            m_nextPanelRead = now + std::chrono::milliseconds(120);
-            m_panelVersion = m_analyzer.PlanVersion();
-            m_panelList = listAddr;
-            ReadPanelRows(listAddr);
+        using namespace std::chrono;
+        const auto start = steady_clock::now();
+        if (start >= m_nextPanelProbe) {
+            const uintptr_t listAddr = FindRuneshapeList();
+            if (!listAddr) {
+                m_panelRows.clear();
+                m_panelList = 0;
+            } else if (start >= m_nextPanelRead || m_panelList != listAddr) {
+                m_panelList = listAddr;
+                ReadPanelRows(listAddr);
+                m_nextPanelRead = steady_clock::now() + milliseconds(120);
+            }
+            // Host UI reads can stall independently of the entity scan. Back
+            // off expensive probes even if plans keep changing while placing.
+            const auto done = steady_clock::now();
+            const auto cost = duration_cast<milliseconds>(done-start);
+            m_nextPanelProbe = done + (cost >= milliseconds(5) ?
+                std::min(cost*3,milliseconds(400)) : milliseconds(0));
         }
         if (!m_panelRows.empty()) DrawPanelRows(dl, m_panelRows, m_bestRow);
     }
@@ -641,8 +657,7 @@ private:
     std::vector<RowItem> m_panelRows;
     int m_bestRow = -1;
     uintptr_t m_panelList = 0;
-    uint64_t m_panelVersion = 0;
-    std::chrono::steady_clock::time_point m_nextPanelRead{};
+    std::chrono::steady_clock::time_point m_nextPanelRead{}, m_nextPanelProbe{};
 
     void ReadPanelRows(uintptr_t listAddr) {
         auto& rows = m_panelRows;
@@ -1264,6 +1279,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.3.1",
+    "1.3.2",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

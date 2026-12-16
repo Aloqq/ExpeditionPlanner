@@ -14,7 +14,9 @@ using namespace std::chrono;
 static bool placing, completed, loading, changeDuringScan, noPlayer;
 static int pins, releases, invalidPins;
 static std::vector<uint8_t> walkable(2692*2277/2, 0xff);
-static int worldCalls, scans, visited;
+static int worldCalls, scans, visited, lootReads;
+static bool slowScan, slowUi;
+static constexpr wchar_t lootPath[] = L"Metadata/Items/WorldItem";
 static uint64_t area = 1;
 
 int main(int argc, char** argv) {
@@ -83,11 +85,13 @@ int main(int argc, char** argv) {
     };
     host.memory.read_wstring = [](uintptr_t addr, wchar_t* out, size_t size) {
         const auto text = reinterpret_cast<const wchar_t*>(addr);
+        if (text == lootPath) ++lootReads;
         if (out) wcscpy_s(out, size, text);
         return wcslen(text) + 1;
     };
     host.entities.enumerate = [](PsdkEntityVisitorFn cb, void* ud) {
         ++scans;
+        if (slowScan) std::this_thread::sleep_for(milliseconds(90));
         if (changeDuringScan) ++area;
         ComponentAddressesAbi comps{};
         EntityInfoAbi e{};
@@ -107,7 +111,7 @@ int main(int argc, char** argv) {
             cb(&e, &comps, ud);
         }
         e.entity_type = PSDK_ENTITY_TYPE_ITEM;
-        e.path_addr = reinterpret_cast<uintptr_t>(L"Metadata/Items/WorldItem");
+        e.path_addr = reinterpret_cast<uintptr_t>(lootPath);
         for (int i = 0; i < 5000; ++i) {
             e.id = 100+i;
             cb(&e, &comps, ud);
@@ -141,7 +145,11 @@ int main(int argc, char** argv) {
         return 1;
     };
     host.ui.is_visible = [](uintptr_t) { return 1; };
-    host.ui.get_string_id = [](uintptr_t, char*, size_t) -> size_t { ++visited; return 0; };
+    host.ui.get_string_id = [](uintptr_t, char*, size_t) -> size_t {
+        if (slowUi && !visited) std::this_thread::sleep_for(milliseconds(60));
+        ++visited;
+        return 0;
+    };
     host.ui.enumerate_children = [](uintptr_t node, PsdkUiChildVisitorFn cb, void* ud) {
         if (node <= 10000) { cb(node*2, 0, ud); cb(node*2+1, 1, ud); }
     };
@@ -163,6 +171,8 @@ int main(int argc, char** argv) {
     };
     for (int i = 0; i < 120; ++i) frame();
     CHECK(scans < 10 && totalVisited > 128 && maxVisited <= 128 && worldCalls == 0);
+    std::printf("Ground item path reads: %d. Normal peak DrawUI %.3f ms.\n", lootReads, maxMs);
+    CHECK(lootReads == 0);
     std::printf("Terrain handles before loading: %d acquired, %d released, %d lifetime violations.\n",
                 pins, releases, invalidPins);
     CHECK(pins > 0 && pins == releases && invalidPins == 0);
@@ -244,12 +254,29 @@ int main(int argc, char** argv) {
     noPlayer = false;
     frame();
     CHECK(window->Active && pins == previousPins + 1);
+    // Slow host calls should be isolated, even if a single call takes
+    // longer than the old scan interval or the 50 ms watchdog threshold.
+    const auto normalPeak = maxMs;
+    ++area;
+    slowScan = slowUi = true;
+    const auto before = scans;
+    frame();
+    CHECK(scans == before+1 && visited == 0);
+    frame();
+    CHECK(scans == before+1 && visited > 0);
+    for (int i=0; i<35; ++i) {
+        frame();
+        CHECK(scans == before+1 && visited == 0 && window->Active);
+    }
+    slowScan = slowUi = false;
+    CHECK(lootReads == 0);
+    std::printf("Injected 90 ms entity and 60 ms UI stalls, followed by 35 cached frames.\n");
     click(window->Pos.x + window->Size.x - 20,window->Pos.y + 15);
     CHECK(!window->Active && !mini->Active);
     plugin->OnDisable();
     CHECK(pins == releases && invalidPins == 0);
     std::printf("Overlay smoke passed after 12 transitions. Peak DrawUI %.3f ms, scan cap %d nodes, %d entity snapshots.\n",
-                maxMs, maxVisited, scans);
+                normalPeak, maxVisited, scans);
     destroy(plugin);
     ImGui::DestroyContext();
     FreeLibrary(dll);

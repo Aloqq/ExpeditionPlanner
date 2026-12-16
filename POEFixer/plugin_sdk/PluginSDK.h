@@ -1507,12 +1507,15 @@ struct Snapshot {
     uint64_t    AreaChangeCounter = 0;
     float       WorldToScreenMatrix[16] = {};
 
+    // Optional plugin-side filter before path and name reads. No HostAbi change.
+    using EntityFilter = bool (*)(const EntityInfoAbi&);
     static Snapshot FromAbi(const SnapshotAbi& a, const HostAbi* abi,
-                            std::optional<EntityType> entityType = std::nullopt);
+                            std::optional<EntityType> entityType = std::nullopt,
+                            EntityFilter filter = nullptr);
 };
 
 inline Snapshot Snapshot::FromAbi(const SnapshotAbi& a, const HostAbi* abi,
-                                  std::optional<EntityType> entityType) {
+                                  std::optional<EntityType> entityType, EntityFilter filter) {
     Snapshot s;
     s.State                = static_cast<GameState>(a.game_state);
     s.CurrentAreaLevel     = a.current_area_level;
@@ -1544,8 +1547,9 @@ inline Snapshot Snapshot::FromAbi(const SnapshotAbi& a, const HostAbi* abi,
             std::vector<Entity>* out;
             const HostAbi*    host;
             std::optional<EntityType> entityType;
+            EntityFilter filter;
         };
-        Ctx ctx{ &s.Entities, abi, entityType };
+        Ctx ctx{ &s.Entities, abi, entityType, filter };
         abi->entities.enumerate(
             [](const EntityInfoAbi* ei, const ComponentAddressesAbi* ca, void* ud) -> int32_t {
                 auto* c = static_cast<Ctx*>(ud);
@@ -1553,6 +1557,7 @@ inline Snapshot Snapshot::FromAbi(const SnapshotAbi& a, const HostAbi* abi,
                 // can contain thousands of entities a monster-only consumer never uses.
                 if (c->entityType && ei->entity_type != static_cast<int32_t>(*c->entityType))
                     return 1;
+                if (c->filter && !c->filter(*ei)) return 1;
                 c->out->push_back(Entity::FromAbi(*ei, *ca, c->host));
                 return 1;
             },
@@ -1578,10 +1583,11 @@ public:
 
     // The optional filter affects only Entities; player/area data is retained.
     // This is a wrapper-side optimization and requires no new host ABI entry.
-    Snapshot GetSnapshot(std::optional<EntityType> entityType = std::nullopt) const {
+    Snapshot GetSnapshot(std::optional<EntityType> entityType = std::nullopt,
+                         Snapshot::EntityFilter filter = nullptr) const {
         SnapshotAbi raw{};
         if (m_abi && m_abi->get_snapshot) m_abi->get_snapshot(&raw);
-        return Snapshot::FromAbi(raw, m_host, entityType);
+        return Snapshot::FromAbi(raw, m_host, entityType, filter);
     }
 
     // Cheap area-change counter WITHOUT the per-entity enumeration that
