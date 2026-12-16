@@ -54,6 +54,9 @@ struct PlannerSettings {
 
     // UI & Overlay
     bool  ShowOverlayWindow    = true;
+    bool  Minimized            = false;
+    float MiniX                = -1.f;
+    float MiniY                = -1.f;
     bool  AutoShowOnExpedition = true;
     float OverlayOpacity       = 0.90f;
     bool  DrawRouteOnLargeMap  = true;
@@ -100,6 +103,9 @@ struct PlannerSettings {
         out << "  \"RuneshapeDivWeight\": " << RuneshapeDivWeight << ",\n";
         out << "  \"ActivePreset\": " << static_cast<int>(ActivePreset) << ",\n";
         out << "  \"ShowOverlayWindow\": " << (ShowOverlayWindow ? "true" : "false") << ",\n";
+        out << "  \"Minimized\": " << (Minimized ? "true" : "false") << ",\n";
+        out << "  \"MiniX\": " << MiniX << ",\n";
+        out << "  \"MiniY\": " << MiniY << ",\n";
         out << "  \"AutoShowOnExpedition\": " << (AutoShowOnExpedition ? "true" : "false") << ",\n";
         out << "  \"OverlayOpacity\": " << OverlayOpacity << ",\n";
         out << "  \"DrawRouteOnLargeMap\": " << (DrawRouteOnLargeMap ? "true" : "false") << ",\n";
@@ -168,6 +174,9 @@ struct PlannerSettings {
         }
 
         getBool("ShowOverlayWindow", ShowOverlayWindow);
+        getBool("Minimized", Minimized);
+        getFloat("MiniX", MiniX);
+        getFloat("MiniY", MiniY);
         getBool("AutoShowOnExpedition", AutoShowOnExpedition);
         getFloat("OverlayOpacity", OverlayOpacity);
         getBool("DrawRouteOnLargeMap", DrawRouteOnLargeMap);

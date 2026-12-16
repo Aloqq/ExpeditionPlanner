@@ -96,6 +96,9 @@ struct Fixture {
 static void RewardsAndOverrides() {
     Fixture f;
     f.Station(10, 590, 500, 2);
+    stations.back().best_rune_count = 2;
+    stations.back().best_runes[0] = 4;
+    stations.back().best_runes[1] = 7;
     f.Reward(10, "Top reward", 25);
     f.Reward(10, "Low price", 2, "Opulence", 99);
     f.Station(11, 410, 500, 8, 0);
@@ -103,6 +106,7 @@ static void RewardsAndOverrides() {
     const auto& p = f.Run();
     CHECK(p.route.size() == 1 && p.route[0].hitsValuableRuneshape);
     CHECK(p.runeshapes[0].bestName == "Top reward" && p.runeshapes[0].inRoute);
+    CHECK((p.runeshapes[0].runeIds == std::vector<int>{4,7}));
     CHECK(p.totalRouteDiv == 0.25f && p.totalRouteScore > 0 && p.route[0].coveredCount == 1);
     f.analyzer.ManualOverrides[10] = -1;
     f.analyzer.InvalidateRoute();
@@ -121,6 +125,11 @@ static void Stacking() {
     f.settings.ActivePreset = RoutePreset::RuneStacking;
     f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
     f.Station(10, 580, 500, 3, 0);
+    stations.back().best_rune_count = 2;
+    stations.back().best_runes[0] = 9;
+    stations.back().best_runes[1] = 1;
+    stations.back().anchor_rune_idx = 1;
+    strcpy_s(stations.back().anchor_name, "Cold");
     f.Reward(10, "Expensive", 500, "Power", 90);
     f.Reward(10, "Propagation", 0, "Cold, Opulence");
     f.Station(11, 500, 580, 9, 0);
@@ -131,6 +140,8 @@ static void Stacking() {
     const auto& p = f.Run();
     CHECK(p.stacking && p.targets.empty() && p.runeshapes[0].bestName == "Propagation");
     CHECK(p.route.size() == 3 && p.runeshapes[0].opulence);
+    CHECK(p.totalKarui == 1 && p.coveredKarui == 0);
+    CHECK(p.runeshapes[0].runeIds == std::vector<int>{1}); // Different recipe from the host.
     CHECK(Dist2D(p.route[0].gridX, p.route[0].gridY, 580, 500) <= p.effective.blastR);
     CHECK(Dist2D(p.route[1].gridX, p.route[1].gridY, 585, 595) <= p.effective.blastR);
     f.analyzer.ManualOverrides[10] = -1;
@@ -235,7 +246,9 @@ static void DetonationKeepsUnclaimedRecipes() {
 static void NoStationsAndCancellation() {
     Fixture f;
     f.snap.Entities.push_back(Entity(3, L"Metadata/Chests/Expedition/Currency", 550, 500, PluginSDK::EntityType::Chest));
+    f.snap.Entities.push_back(Entity(315, L"Metadata/Chests/Expedition/Chest", 551, 500, PluginSDK::EntityType::Chest));
     CHECK(!f.Run().route.empty());
+    CHECK(f.analyzer.LastPlan().totalOtherChests == 1 && f.analyzer.LastPlan().totalCurrChests == 1);
     f.snap.Entities.push_back(Entity(4, L"ExpeditionExplosive", 550, 500));
     f.Run();
     f.snap.Entities.back() = Entity(5, L"Metadata/Monsters/LeagueExpeditionNew/Monster", 550, 500, PluginSDK::EntityType::Monster);

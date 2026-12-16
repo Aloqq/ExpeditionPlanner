@@ -72,6 +72,7 @@ struct PricedReward {
     bool        opulence = false;
     int         comboWeight = 0;
     int         recipeSize = 0;
+    int         sourceIndex = -1;
 };
 
 struct RuneshapeInfo {
@@ -96,7 +97,7 @@ struct RuneshapeInfo {
     float       distFromStart = 0.0f;
 
     std::vector<PricedReward> rewards;
-    int         bestIdx       = -1;
+    std::vector<int> runeIds;
     float       bestDiv       = 0.0f;
     float       bestChaos     = 0.0f;
     std::string bestName;
@@ -187,8 +188,6 @@ struct PlanResult {
 
     bool  targetingRuneshape = false;
     bool  hasBoss            = false;
-    float maxRuneshapeDiv    = 0.0f;
-    float sumValuableRsDiv   = 0.0f;
     float totalRouteDiv      = 0.0f;
     float totalRouteScore    = 0.0f;
 
@@ -199,6 +198,7 @@ struct PlanResult {
     int   coveredCurrChests  = 0;
     int   coveredRelics      = 0;
     int   coveredOther       = 0;
+    int   coveredOtherChests = 0;
 
     int   totalKarui         = 0;
     int   totalRareCurr      = 0;
@@ -207,6 +207,7 @@ struct PlanResult {
     int   totalCurrChests    = 0;
     int   totalRelics        = 0;
     int   totalOther         = 0;
+    int   totalOtherChests   = 0;
 
     std::vector<RuneshapeInfo> runeshapes;
     std::vector<TargetPoint>   targets;
@@ -384,6 +385,22 @@ struct WalkGridView {
     int            w = 0;
     int            h = 0;
     size_t         sizeBytes = 0;
+    std::shared_ptr<const std::vector<uint8_t>> owner;
+
+    WalkGridView Owned() const {
+        if (!Valid() || (w & 1) != 0 || sizeBytes != static_cast<size_t>(w / 2) * h ||
+            sizeBytes > 128u * 1024u * 1024u) return {};
+        if (owner) return *this;
+        auto copy = std::make_shared<const std::vector<uint8_t>>(data, data + sizeBytes);
+        return {copy->data(), w, h, sizeBytes, copy};
+    }
+
+    static WalkGridView Capture(const PluginSDK::TerrainService& terrain) {
+        // SDK v6 requires release before the next snapshot, even during area
+        // loading. No host handle or pointer escapes this function.
+        auto pinned = terrain.GetWalkableGrid();
+        return WalkGridView{pinned.Data(), pinned.Width(), pinned.Height(), pinned.SizeBytes()}.Owned();
+    }
 
     bool Valid() const { return data != nullptr && w > 0 && h > 0 && sizeBytes > 0; }
 
@@ -473,7 +490,6 @@ public:
         m_previousDetonators.clear();
         m_finishedDetonators.clear();
         m_lastRuneshapes.clear();
-        m_grid.reset();
         m_gridData = nullptr;
         m_hasIndicator = false;
         m_cachedTargets.clear();
@@ -798,7 +814,8 @@ public:
             m_lastRuneshapes.begin(), m_lastRuneshapes.end(), [](const auto& a, const auto& b) {
                 return a.entityId == b.entityId && a.completed == b.completed && a.comboWeight == b.comboWeight &&
                        a.rewardCount == b.rewardCount && a.bestIndex == b.bestIndex && a.holeCount == b.holeCount &&
-                       a.anchorName == b.anchorName && a.propagatingSlots == b.propagatingSlots && a.bestRunes == b.bestRunes;
+                       a.anchorName == b.anchorName && a.anchorRuneIdx == b.anchorRuneIdx &&
+                       a.propagatingSlots == b.propagatingSlots && a.bestRunes == b.bestRunes;
             });
         const bool allDone = !stations.empty() &&
             std::all_of(stations.begin(), stations.end(), [](const auto& rs) { return rs.completed; });
@@ -828,10 +845,7 @@ public:
             m_lastRuneshapes = std::move(stations);
             m_ninjaRevision = ninjaRevision;
             m_hostRevision = hostRevision;
-            if (walkGrid.data != m_gridData) {
-                m_gridData = walkGrid.data;
-                m_grid.reset();
-            }
+            m_gridData = walkGrid.data;
             CancelRoute();
             RebuildPlan(snap, ctx, m_lastRuneshapes, liveBombs, ninja, settings, walkGrid, canPlan);
             m_dirty = false;
@@ -915,10 +929,8 @@ private:
     struct SearchJob {
         PlannerSettings settings;
         WalkGridView view;
-        std::shared_ptr<const std::vector<uint8_t>> grid;
     };
     const uint8_t* m_gridData = nullptr;
-    std::shared_ptr<const std::vector<uint8_t>> m_grid;
     std::optional<SearchJob> m_nextSearch;
     std::stop_source m_cancel;
     std::future<PlanResult> m_search;
@@ -1079,6 +1091,7 @@ private:
             for (int idx = 0; idx < static_cast<int>(rawRewards.size()); ++idx) {
                 const auto& rw = rawRewards[idx];
                 PricedReward pr;
+                pr.sourceIndex      = idx;
                 pr.name             = rw.name;
                 pr.count            = rw.count;
                 pr.propagatingRunes = rw.propagatingRunes;
@@ -1113,7 +1126,9 @@ private:
             info.comboWeight = rs.comboWeight;
             if (!info.rewards.empty()) {
                 const auto& best = info.rewards.front();
-                info.bestIdx = 0;
+                // The SDK exposes a full rune sequence only for its own choice.
+                // Our price or stacking preset can recommend another recipe.
+                if (best.sourceIndex == rs.bestIndex) info.runeIds = rs.bestRunes;
                 info.bestDiv = best.totalDiv;
                 info.bestChaos = best.totalChaos;
                 info.bestName = best.name;
@@ -1123,14 +1138,12 @@ private:
                 info.opulence |= best.opulence;
                 if (best.comboWeight != 0) info.comboWeight = best.comboWeight;
             }
+            if (info.runeIds.empty() && rs.anchorRuneIdx >= 0 && !rs.anchorName.empty())
+                info.runeIds.push_back(rs.anchorRuneIdx);
             if (!info.propagationCount) info.propagationCount = std::popcount(info.propagationMask);
             info.tier = ClassifyTier(info.bestDiv, s);
             if (!info.completed && !info.ignored) {
-                res.maxRuneshapeDiv = (std::max)(res.maxRuneshapeDiv, info.bestDiv);
                 info.isValuable = info.forced || res.stacking || info.bestDiv >= s.MinTargetRuneshapeDiv;
-            }
-            if (info.isValuable) {
-                res.sumValuableRsDiv += info.bestDiv;
             }
 
             res.runeshapes.push_back(std::move(info));
@@ -1158,7 +1171,7 @@ private:
 
         // 2. Collect targets
         for (const auto& [id, tp] : m_cachedTargets) {
-            if (tp.opened || res.stacking) continue;
+            if (tp.opened) continue;
             if (m_previousDetonators.size() > 1) {
                 const float distance = Dist2D(tp.gridX, tp.gridY, res.startX, res.startY);
                 if (std::any_of(m_previousDetonators.begin(), m_previousDetonators.end(), [&](const auto& det) {
@@ -1175,21 +1188,14 @@ private:
                 case TargetKind::CurrencyChest:     ++res.totalCurrChests; break;
                 case TargetKind::Relic:             ++res.totalRelics; break;
                 case TargetKind::OtherTarget:       ++res.totalOther; break;
+                case TargetKind::OtherChest:        ++res.totalOtherChests; break;
                 default: break;
             }
-            res.targets.push_back(std::move(copy));
+            if (!res.stacking) res.targets.push_back(std::move(copy));
         }
 
-        // The SDK owns the terrain handle. Copy its immutable bytes only once
-        // per grid so changing areas cannot invalidate a running search.
         if (canPlan && (!res.targets.empty() || !res.runeshapes.empty())) {
-            WalkGridView view{};
-            if (walkGrid.Valid()) {
-                if (!m_grid) m_grid = std::make_shared<const std::vector<uint8_t>>(
-                    walkGrid.data, walkGrid.data + walkGrid.sizeBytes);
-                view = {m_grid->data(), walkGrid.w, walkGrid.h, m_grid->size()};
-            }
-            m_nextSearch = SearchJob{s, view, m_grid};
+            m_nextSearch = SearchJob{s, walkGrid.Owned()};
         }
 
         m_lastPlan = std::move(res);
@@ -1277,6 +1283,7 @@ private:
                     case TargetKind::CurrencyChest:     ++res.coveredCurrChests; break;
                     case TargetKind::Relic:             ++res.coveredRelics; break;
                     case TargetKind::OtherTarget:       ++res.coveredOther; break;
+                    case TargetKind::OtherChest:        ++res.coveredOtherChests; break;
                     default: break;
                 }
             }

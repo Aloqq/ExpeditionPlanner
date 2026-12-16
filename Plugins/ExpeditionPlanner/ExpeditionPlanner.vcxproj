@@ -96,6 +96,8 @@
     <ClInclude Include="src\ExpeditionRouter.h" />
     <ClInclude Include="src\NinjaPricerClient.h" />
     <ClInclude Include="src\PlannerSettings.h" />
+    <ClInclude Include="src\PlannerWindow.h" />
+    <ClInclude Include="src\RuneIcons.h" />
     <ClInclude Include="src\SimpleJson.h" />
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginAbi.h" />
     <ClInclude Include="..\..\POEFixer\plugin_sdk\PluginSDK.h" />
