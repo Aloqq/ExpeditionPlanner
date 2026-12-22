@@ -11,13 +11,89 @@
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 using namespace std::chrono;
-static bool placing, completed, loading, changeDuringScan, noPlayer;
-static int pins, releases, invalidPins;
+static bool placing, completed, loading, changeDuringScan, noPlayer, noStations;
+static int pins, releases, invalidPins, uhtredLookups;
 static std::vector<uint8_t> walkable(2692*2277/2, 0xff);
 static int worldCalls, scans, visited, lootReads;
-static bool slowScan, slowUi;
+static bool slowScan, slowUi, panelMode;
 static constexpr wchar_t lootPath[] = L"Metadata/Items/WorldItem";
 static uint64_t area = 1;
+
+// Simulated Runeshape Combinations UI tree:
+//   root(1001) -> window(1002, vis=1)
+//     -> title(1003, "Runeshape Combinations", vis=1)
+//     -> container(1004, vis=0)  // intermediate container with local visible bit cleared
+//       -> list(1005, vis=1, rect=[200,100,400,320])
+//         -> row1(1010, vis=1, rect=[210,120,380,40]) -> lbl(1011, "1x Cheap Orb"), sym(1012, 50x50)
+//         -> row2(1020, vis=1, rect=[210,180,380,40]) -> lbl(1021, "3x Mid Orb"),   sym(1022, 50x50)
+//         -> row3(1030, vis=1, rect=[210,720,380,40]) -> lbl(1031, "1x Uhtred\xE2\x80\x99s Sidereus"), sym(1032, 50x50)
+static const char* FakeUiString(uintptr_t node) {
+    switch (node) {
+        case 1003: return "Runeshape Combinations";
+        case 1011: return "1x Cheap Orb";
+        case 1021: return "3x Mid Orb";
+        case 1031: return "1x Uhtred\xE2\x80\x99s Sidereus";
+        default:   return "";
+    }
+}
+static int FakeUiIsVisible(uintptr_t node) {
+    if (!panelMode) return 1;
+    return node == 1004 ? 0 : 1;
+}
+static int FakeUiRead(uintptr_t node, UiElementAbi* e) {
+    e->valid = 1;
+    if (!panelMode) {
+        e->parent_addr = 1;
+        return 1;
+    }
+    switch (node) {
+        case 1001: e->parent_addr = 0; break;
+        case 2:    e->parent_addr = 1001; break;
+        case 1002: e->parent_addr = 1001; break;
+        case 1003: e->parent_addr = 1002; break;
+        case 1004: e->parent_addr = 1002; break;
+        case 1005: e->parent_addr = 1004; break;
+        case 1010: e->parent_addr = 1005; break;
+        case 1011: e->parent_addr = 1010; break;
+        case 1012: e->parent_addr = 1010; e->unscaled_width = 50; e->unscaled_height = 50; break;
+        case 1020: e->parent_addr = 1005; break;
+        case 1021: e->parent_addr = 1020; break;
+        case 1022: e->parent_addr = 1020; e->unscaled_width = 50; e->unscaled_height = 50; break;
+        case 1030: e->parent_addr = 1005; break;
+        case 1031: e->parent_addr = 1030; break;
+        case 1032: e->parent_addr = 1030; e->unscaled_width = 50; e->unscaled_height = 50; break;
+        default:   e->parent_addr = 1001; break;
+    }
+    return 1;
+}
+static int FakeUiRect(uintptr_t node, float* x, float* y, float* w, float* h) {
+    if (!panelMode) return 0;
+    switch (node) {
+        case 1002: *x = 180; *y = 60;  *w = 460; *h = 400; return 1;
+        case 1004: *x = 190; *y = 90;  *w = 430; *h = 350; return 1;
+        case 1005: *x = 200; *y = 100; *w = 400; *h = 320; return 1;
+        case 1010: *x = 210; *y = 120; *w = 380; *h = 40;  return 1;
+        case 1020: *x = 210; *y = 180; *w = 380; *h = 40;  return 1;
+        case 1030: *x = 210; *y = 720; *w = 380; *h = 40;  return 1;
+        default: return 0;
+    }
+}
+static void FakeUiChildren(uintptr_t node, PsdkUiChildVisitorFn cb, void* ud) {
+    if (!panelMode) {
+        if (node <= 10000) { cb(node*2, 0, ud); cb(node*2+1, 1, ud); }
+        return;
+    }
+    switch (node) {
+        case 1001: cb(1002, 0, ud); break;
+        case 1002: cb(1003, 0, ud); cb(1004, 1, ud); break;
+        case 1004: cb(1005, 0, ud); break;
+        case 1005: cb(1010, 0, ud); cb(1020, 1, ud); cb(1030, 2, ud); break;
+        case 1010: cb(1011, 0, ud); cb(1012, 1, ud); break;
+        case 1020: cb(1021, 0, ud); cb(1022, 1, ud); break;
+        case 1030: cb(1031, 0, ud); cb(1032, 1, ud); break;
+        default: break;
+    }
+}
 
 int main(int argc, char** argv) {
     CHECK(argc == 2);
@@ -118,6 +194,7 @@ int main(int argc, char** argv) {
         }
     };
     host.runeshape.enumerate_runeshapes = [](PsdkRuneshapeVisitorFn cb, void* ud) {
+        if (noStations) return;
         RuneshapeAbi rs{};
         rs.entity_id = 3;
         rs.reward_count = 1;
@@ -132,6 +209,22 @@ int main(int argc, char** argv) {
         cb(&r, ud);
     };
     host.prices.get_rates = [](float* d, float* e) { *d = 100; *e = 1; };
+    host.prices.lookup_price = [](const char* name, PriceResultAbi* out) -> int32_t {
+        if (!name || !out) return 0;
+        *out = {};
+        if (std::strcmp(name, "Cheap Orb") == 0) {
+            out->found = 1; out->chaos = 5.f; out->divine = 0.05f; return 1;
+        }
+        if (std::strcmp(name, "Mid Orb") == 0) {
+            out->found = 1; out->chaos = 10.f; out->divine = 0.10f; return 1;
+        }
+        // Only match ASCII apostrophe so we verify curly apostrophe normalization.
+        if (std::strcmp(name, "Uhtred's Sidereus") == 0) {
+            ++uhtredLookups;
+            out->found = 1; out->chaos = 250.f; out->divine = 2.50f; return 1;
+        }
+        return 0;
+    };
     host.terrain.get_world_to_grid_convertor = [] { return 1.f; };
     host.render.world_to_screen = [](float x, float y, float, float* sx, float* sy) {
         ++worldCalls;
@@ -139,20 +232,24 @@ int main(int argc, char** argv) {
         return 1;
     };
     host.ui.get_ui_root = []() -> uintptr_t { return 2; };
-    host.ui.read = [](uintptr_t, UiElementAbi* e) {
-        e->valid = 1;
-        e->parent_addr = 1;
-        return 1;
-    };
-    host.ui.is_visible = [](uintptr_t) { return 1; };
-    host.ui.get_string_id = [](uintptr_t, char*, size_t) -> size_t {
+    host.ui.read = FakeUiRead;
+    host.ui.is_visible = FakeUiIsVisible;
+    host.ui.get_string_id = [](uintptr_t node, char* buf, size_t size) -> size_t {
         if (slowUi && !visited) std::this_thread::sleep_for(milliseconds(60));
         ++visited;
-        return 0;
+        if (!panelMode) return 0;
+        const char* s = FakeUiString(node);
+        const size_t len = std::strlen(s);
+        if (len == 0) return 0;
+        if (buf && size > 0) {
+            const size_t n = (std::min)(len, size - 1);
+            std::memcpy(buf, s, n);
+            buf[n] = '\0';
+        }
+        return len + 1;
     };
-    host.ui.enumerate_children = [](uintptr_t node, PsdkUiChildVisitorFn cb, void* ud) {
-        if (node <= 10000) { cb(node*2, 0, ud); cb(node*2+1, 1, ud); }
-    };
+    host.ui.compute_screen_rect = FakeUiRect;
+    host.ui.enumerate_children = FakeUiChildren;
 
     auto* plugin = create();
     attach(plugin, &host, "");
@@ -228,6 +325,46 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(milliseconds(100));
     frame();
     CHECK(!window->Active && worldCalls == 0);
+    // Post-detonation Runeshape Combinations panel checks:
+    // 1) All runeshapes completed, panel still discovered & drawn through is_visible=0 container.
+    // 2) Scrolled-out BEST row (y=720 outside viewport [100,420]) is clipped and draws a pinned callout near viewport.
+    {
+        auto verifyPanelBg = []() -> bool {
+            auto* bg = ImGui::GetBackgroundDrawList();
+            if (!bg || bg->VtxBuffer.Size <= 0) {
+                std::fprintf(stderr, "bg=%p vtx=%d\n", static_cast<void*>(bg), bg ? bg->VtxBuffer.Size : -1);
+                return false;
+            }
+            int nearScrolled = 0, nearCallout = 0;
+            for (const auto& v : bg->VtxBuffer) {
+                if (v.pos.y >= 700.f && v.pos.y <= 780.f) ++nearScrolled;
+                if (v.pos.y >= 420.f && v.pos.y <= 470.f && v.pos.x >= 200.f && v.pos.x <= 610.f) ++nearCallout;
+            }
+            if (nearScrolled != 0 || nearCallout == 0) {
+                std::fprintf(stderr, "nearScrolled=%d nearCallout=%d vtx=%d\n",
+                             nearScrolled, nearCallout, bg->VtxBuffer.Size);
+                return false;
+            }
+            return true;
+        };
+        panelMode = true;
+        uhtredLookups = 0;
+        ++area;
+        for (int i = 0; i < 6; ++i) frame();
+        CHECK(uhtredLookups > 0 && verifyPanelBg());
+
+        // 3) Zero stations returned by host (exact post-detonation screenshot 2 case).
+        noStations = true;
+        completed = false;
+        uhtredLookups = 0;
+        ++area;
+        for (int i = 0; i < 6; ++i) frame();
+        CHECK(uhtredLookups > 0 && verifyPanelBg());
+
+        panelMode = false;
+        noStations = false;
+        std::printf("Runeshape panel post-detonation, hidden-container BFS, viewport clip & off-screen BEST checks passed.\n");
+    }
     ++area;
     completed = placing = false;
     frame();

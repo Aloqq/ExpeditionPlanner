@@ -488,6 +488,7 @@ public:
         m_lastActiveDetId = 0;
         m_finished = false;
         m_previousDetonators.clear();
+        m_cachedDetonators.clear();
         m_finishedDetonators.clear();
         m_lastRuneshapes.clear();
         m_gridData = nullptr;
@@ -522,7 +523,7 @@ public:
         std::unordered_set<uint32_t> stationIds;
         for (const auto& rs : stations) stationIds.insert(static_cast<uint32_t>(rs.entityId));
         std::unordered_map<uint32_t, PlacedBomb> frameBombs;
-        std::vector<PlacedBomb> detonators;
+        std::unordered_set<uint32_t> seenDetonators;
         std::vector<PlacedBomb> detonationEvidence;
         m_seenTargets.clear();
         m_hasIndicator = false;
@@ -559,9 +560,23 @@ public:
                 e.EntityType != PluginSDK::EntityType::ExpeditionRemnant &&
                 e.EntitySubtype != PluginSDK::EntitySubtype::ExpeditionChest) continue;
 
-            // A sleeping detonator can supply a map preview, never a live placement.
+            // Cache detonators across the area so moving away or leaving the awake
+            // bubble does not drop the active chain or reset placed bombs.
             if (pathLower.find("expeditiondetonator") != std::string::npos) {
-                detonators.push_back({e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight, e.IsSleeping});
+                seenDetonators.insert(e.Id);
+                auto it = m_cachedDetonators.find(e.Id);
+                if (it == m_cachedDetonators.end()) {
+                    m_cachedDetonators[e.Id] = {e.Id, e.GridPositionX, e.GridPositionY, e.TerrainHeight, e.IsSleeping};
+                    entityChanged = true;
+                } else {
+                    if (it->second.gridX != e.GridPositionX || it->second.gridY != e.GridPositionY) {
+                        entityChanged = true;
+                    }
+                    it->second.gridX = e.GridPositionX;
+                    it->second.gridY = e.GridPositionY;
+                    it->second.terrainZ = e.TerrainHeight;
+                    it->second.sleeping = e.IsSleeping;
+                }
                 continue;
             }
 
@@ -718,10 +733,19 @@ public:
                        Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, t.gridX, t.gridY) < 180.f;
             });
             entityChanged |= removed != 0;
+            const auto removedDet = std::erase_if(m_cachedDetonators, [&](const auto& entry) {
+                const auto& d = entry.second;
+                return !seenDetonators.contains(entry.first) &&
+                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, d.gridX, d.gridY) < 180.f;
+            });
+            entityChanged |= removedDet != 0;
         }
 
         // Match to the closest current encounter. Never substitute the player
         // position for a missing detonator or reuse a previous area's origin.
+        std::vector<PlacedBomb> detonators;
+        detonators.reserve(m_cachedDetonators.size());
+        for (const auto& [id, det] : m_cachedDetonators) detonators.push_back(det);
         std::sort(detonators.begin(), detonators.end(), [](const auto& a, const auto& b) {
             return a.entityId < b.entityId;
         });
@@ -738,7 +762,17 @@ public:
             }
             return result;
         };
-        const auto* active = nearest(snap.Player.GridPositionX, snap.Player.GridPositionY);
+        const PlacedBomb* active = nullptr;
+        if (!m_placedBombs.empty() && m_lastActiveDetId != 0 && !m_finishedDetonators.contains(m_lastActiveDetId)) {
+            for (const auto& det : detonators) {
+                if (det.entityId == m_lastActiveDetId) { active = &det; break; }
+            }
+        }
+        if (!active) {
+            active = snap.Player.IsValid
+                ? nearest(snap.Player.GridPositionX, snap.Player.GridPositionY)
+                : (detonators.empty() ? nullptr : &detonators.front());
+        }
         const uint32_t activeDetId = active ? active->entityId : 0;
         const bool switched = activeDetId != m_lastActiveDetId;
         if (switched) m_placedBombs.clear();
@@ -769,13 +803,13 @@ public:
                 m_placedBombs[id] = pb;
         }
 
-        // Prune undone bombs: if a previously seen bomb is within 220 grid units of the player
+        // Prune undone bombs: if a previously seen bomb is within 180 grid units of the player
         // (inside the awake bubble) and is no longer in frameBombs, it was undone or removed.
         if (snap.Player.IsValid) {
             for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
                 if (frameBombs.find(it->first) == frameBombs.end() &&
                     Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
-                           it->second.gridX, it->second.gridY) <= 220.0f) {
+                           it->second.gridX, it->second.gridY) < 180.0f) {
                     it = m_placedBombs.erase(it);
                 } else {
                     ++it;
@@ -823,12 +857,7 @@ public:
         const bool finished = allDone || m_finishedDetonators.contains(activeDetId);
         if (!active || finished) liveBombs.clear();
         if (finished) m_placedBombs.clear();
-        const bool nearby = active && !active->sleeping && snap.Player.IsValid &&
-            Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, m_detX, m_detY) <= 220.f;
-        // An active chain can extend far beyond the initial awake radius.
-        // An isolated cursor cannot start one at a distant sleeping detonator.
-        const bool canPlan = active && !finished && snap.Player.IsValid &&
-                             (nearby || !liveBombs.empty());
+        const bool canPlan = active && !finished && snap.Player.IsValid;
         const bool bombsChanged = !std::equal(liveBombs.begin(), liveBombs.end(),
             m_lastPlan.placedBombs.begin(), m_lastPlan.placedBombs.end(), [](const auto& a, const auto& b) {
                 return a.entityId == b.entityId && a.gridX == b.gridX && a.gridY == b.gridY;
@@ -905,6 +934,7 @@ private:
     bool     m_bossFound      = false;
     float    m_detX = 0.0f, m_detY = 0.0f, m_detZ = 0.0f;
     std::vector<PlacedBomb> m_previousDetonators;
+    std::unordered_map<uint32_t, PlacedBomb> m_cachedDetonators;
     std::unordered_set<uint32_t> m_finishedDetonators;
     std::unordered_set<uint32_t> m_seenTargets;
     uint32_t m_lastActiveDetId = 0;

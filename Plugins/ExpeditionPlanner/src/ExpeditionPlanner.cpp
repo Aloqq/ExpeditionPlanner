@@ -327,6 +327,9 @@ public:
         m_analyzer.PollRoute();
         const auto& plan = m_analyzer.LastPlan();
         const auto& snap = *m_snapshot;
+        if (plan.hasExpedition || !plan.runeshapes.empty()) {
+            m_areaHadExpedition = true;
+        }
         if (plan.hasExpedition && !m_analyzer.Searching() &&
             (m_logRequested || (m_showDiagEntities && m_analyzer.PlanVersion() != m_lastLoggedVersion && now >= m_nextLog))) {
             m_logRequested = false;
@@ -334,9 +337,12 @@ public:
             m_nextLog = now + std::chrono::seconds(2);
             WriteDebugLog(plan);
         }
-        if (m_settings.HighlightRuneshapePanel && !plan.runeshapes.empty() &&
-            std::chrono::steady_clock::now() - now < std::chrono::milliseconds(8)) {
-            if (auto* bg = ImGui::GetBackgroundDrawList()) DrawRuneshapePanelPrices(bg);
+        if (m_settings.HighlightRuneshapePanel) {
+            const bool allowProbe = std::chrono::steady_clock::now() - now < std::chrono::milliseconds(8);
+            const bool fastDiscover = m_areaHadExpedition || plan.hasExpedition || !plan.runeshapes.empty();
+            if (auto* bg = ImGui::GetBackgroundDrawList()) {
+                DrawRuneshapePanelPrices(bg, allowProbe, fastDiscover);
+            }
         }
         if (!plan.hasExpedition) {
             SetWantsInput(false);
@@ -382,16 +388,21 @@ private:
     std::optional<PluginSDK::Snapshot> m_snapshot;
     std::chrono::steady_clock::time_point m_nextScan{}, m_nextLog{};
 
+    bool     m_areaHadExpedition  = false;
     void ResetEncounter() {
-        if (!m_snapshot && !m_walkable.Valid() && !m_analyzer.LastPlan().hasExpedition) return;
+        if (!m_snapshot && !m_walkable.Valid() && !m_analyzer.LastPlan().hasExpedition &&
+            !m_areaHadExpedition && !m_rsWindowAddr && !m_rsListAddr && m_panelRows.empty()) return;
         m_snapshot.reset();
         m_analyzer.ResetArea(0);
         m_walkable = {};
         m_lastAutoShownArea = ~uint64_t{0};
+        m_areaHadExpedition = false;
         m_rsWindowAddr = m_rsListAddr = 0;
         m_rsScan = {};
         m_panelRows.clear();
+        m_bestRow = -1;
         m_panelList = 0;
+        m_hasPanelClip = false;
         m_nextPanelProbe = m_nextPanelRead = {};
         m_logRequested = false;
         m_lastRsDiscover = {};
@@ -555,18 +566,19 @@ private:
 
     // Both discovery passes used to walk up to 20,000 host UI nodes in one
     // DrawUI call. Resume the same traversal on later frames instead.
-    uintptr_t FindRuneshapeList() {
+    uintptr_t FindRuneshapeList(bool fastDiscover) {
         using namespace std::chrono;
         const auto now = steady_clock::now();
         if (m_rsListAddr) {
-            if (ctx()->Ui.IsVisible(m_rsWindowAddr) && ctx()->Ui.IsVisible(m_rsListAddr))
+            if (ctx()->Ui.IsVisible(m_rsWindowAddr))
                 return m_rsListAddr;
             m_rsWindowAddr = m_rsListAddr = 0;
             m_lastRsDiscover = {};
         }
         auto& scan = m_rsScan;
         if (!scan.root) {
-            if (now - m_lastRsDiscover < milliseconds(800)) return 0;
+            const auto cooldown = fastDiscover ? milliseconds(800) : milliseconds(5000);
+            if (now - m_lastRsDiscover < cooldown) return 0;
             m_lastRsDiscover = now;
             const auto hud = ctx()->Ui.GetUiRoot();
             if (!hud) return 0;
@@ -575,11 +587,16 @@ private:
             RefreshRsTexts();
             scan.Begin(scan.root);
         }
+        if (scan.window && !ctx()->Ui.IsVisible(scan.window)) {
+            scan = {};
+            m_lastRsDiscover = now;
+            return 0;
+        }
         const auto deadline = now + milliseconds(2);
         for (int n = 0; n < 128 && scan.head < scan.queue.size(); ++n) {
             if (steady_clock::now() >= deadline) return 0;
             const auto node = scan.queue[scan.head++];
-            if (node != scan.root && !ctx()->Ui.IsVisible(node)) continue;
+            if (!scan.window && node != scan.root && !ctx()->Ui.IsVisible(node)) continue;
             const auto id = ctx()->Ui.GetStringId(node);
             if (!scan.window && !id.empty() && NinjaRuneshape::TitleMatches(id, m_rsTitles)) {
                 scan.window = node;
@@ -587,6 +604,11 @@ private:
                     const auto parent = ctx()->Ui.Read(scan.window).ParentAddress;
                     if (!parent || parent == scan.root) break;
                     scan.window = parent;
+                }
+                if (!ctx()->Ui.IsVisible(scan.window)) {
+                    scan = {};
+                    m_lastRsDiscover = now;
+                    return 0;
                 }
                 scan.Begin(scan.window);
                 continue;
@@ -606,7 +628,7 @@ private:
                 }
             }
             for (const auto child : ctx()->Ui.GetChildren(node)) {
-                if (scan.queue.size() >= (scan.window ? 8000u : 12000u)) break;
+                if (scan.queue.size() >= (scan.window ? 8000u : 20000u)) break;
                 if (child && scan.seen.insert(child).second) scan.queue.push_back(child);
             }
         }
@@ -617,21 +639,27 @@ private:
         return 0;
     }
 
-    void DrawRuneshapePanelPrices(ImDrawList* dl) {
+    void DrawRuneshapePanelPrices(ImDrawList* dl, bool allowProbe, bool fastDiscover) {
         if (m_analyzer.CurrentAreaCounter() != m_rsAreaCounter) {
             m_rsAreaCounter = m_analyzer.CurrentAreaCounter();
             m_rsScan = {};
             m_lastRsDiscover = {};
             m_rsWindowAddr  = 0;
             m_rsListAddr    = 0;
+            m_panelRows.clear();
+            m_bestRow = -1;
+            m_panelList = 0;
+            m_hasPanelClip = false;
         }
         using namespace std::chrono;
         const auto start = steady_clock::now();
-        if (start >= m_nextPanelProbe) {
-            const uintptr_t listAddr = FindRuneshapeList();
+        if (allowProbe && start >= m_nextPanelProbe) {
+            const uintptr_t listAddr = FindRuneshapeList(fastDiscover);
             if (!listAddr) {
                 m_panelRows.clear();
+                m_bestRow = -1;
                 m_panelList = 0;
+                m_hasPanelClip = false;
             } else if (start >= m_nextPanelRead || m_panelList != listAddr) {
                 m_panelList = listAddr;
                 ReadPanelRows(listAddr);
@@ -653,26 +681,63 @@ private:
         float totalEx    = 0.0f;
         float totalChaos = 0.0f;
         bool  priced     = false;
+        std::string label;
     };
     std::vector<RowItem> m_panelRows;
     int m_bestRow = -1;
     uintptr_t m_panelList = 0;
+    bool  m_hasPanelClip = false;
+    float m_panelClipX0 = 0.0f, m_panelClipY0 = 0.0f, m_panelClipX1 = 0.0f, m_panelClipY1 = 0.0f;
     std::chrono::steady_clock::time_point m_nextPanelRead{}, m_nextPanelProbe{};
 
     void ReadPanelRows(uintptr_t listAddr) {
         auto& rows = m_panelRows;
         rows.clear();
         m_bestRow = -1;
+        m_hasPanelClip = false;
+
+        const auto screen = ctx()->Game.GetScreenSize();
+        if (screen.Width > 0.0f && screen.Height > 0.0f) {
+            float cx0 = 0.0f, cy0 = 0.0f;
+            float cx1 = screen.Width, cy1 = screen.Height;
+            uintptr_t node = listAddr;
+            bool anyRect = false;
+            for (int i = 0; node && i < 8; ++i) {
+                float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+                if (ctx()->Ui.ComputeScreenRect(node, x, y, w, h) && w > 1.0f && h > 1.0f) {
+                    cx0 = (std::max)(cx0, x);
+                    cy0 = (std::max)(cy0, y);
+                    cx1 = (std::min)(cx1, x + w);
+                    cy1 = (std::min)(cy1, y + h);
+                    anyRect = true;
+                }
+                if (node == m_rsWindowAddr) break;
+                node = ctx()->Ui.Read(node).ParentAddress;
+            }
+            if (anyRect && cx1 > cx0 && cy1 > cy0) {
+                m_hasPanelClip = true;
+                m_panelClipX0 = cx0;
+                m_panelClipY0 = cy0;
+                m_panelClipX1 = cx1;
+                m_panelClipY1 = cy1;
+            }
+        }
+
         const auto& plan = m_analyzer.LastPlan();
+        const bool useStackingMatch = plan.stacking && std::any_of(
+            plan.runeshapes.begin(), plan.runeshapes.end(),
+            [](const auto& rs) { return !rs.completed && !rs.ignored && !rs.rewards.empty(); });
         const ExpRouter::PricedReward* bestRecipe = nullptr;
+        int bestPriceRow = -1;
         float bestDiv = 0.0f;
+        float bestChaos = 0.0f;
 
         RefreshRsTexts();
         const float chaosPerDiv = m_ninja.ChaosPerDiv(ctx());
         const float exaltPerDiv = m_ninja.ExaltPerDiv(ctx());
 
         for (uintptr_t row : ctx()->Ui.GetChildren(listAddr)) {
-            if (rows.size() >= 64) break;
+            if (rows.size() >= 256) break;
             if (!row || !ctx()->Ui.IsVisible(row)) continue;
             const uintptr_t lbl = GetRsRowLabel(row);
             if (!lbl) continue;
@@ -686,6 +751,7 @@ private:
 
             RowItem item;
             item.x = rx; item.y = ry; item.w = rw; item.h = rh;
+            item.label = std::to_string(qty) + "x " + name;
             const auto lk = m_ninja.Lookup(name, ctx());
             if (lk.found) {
                 item.priced     = true;
@@ -694,12 +760,14 @@ private:
                     ? (lk.unitChaos * static_cast<float>(qty))
                     : (item.totalDiv * chaosPerDiv);
                 item.totalEx    = (exaltPerDiv > 0.0f) ? (item.totalDiv * exaltPerDiv) : 0.0f;
-                if (!plan.stacking && item.totalDiv > bestDiv) {
+                if ((item.totalDiv > 0.0f || item.totalChaos > 0.0f) &&
+                    (item.totalDiv > bestDiv || (item.totalDiv == bestDiv && item.totalChaos > bestChaos))) {
                     bestDiv = item.totalDiv;
-                    m_bestRow = static_cast<int>(rows.size());
+                    bestChaos = item.totalChaos;
+                    bestPriceRow = static_cast<int>(rows.size());
                 }
             }
-            if (plan.stacking) {
+            if (useStackingMatch) {
                 // A price-only BEST badge conflicts with the selected preset.
                 // Only recommend unambiguous rows that match a resolved recipe.
                 const ExpRouter::PricedReward* match = nullptr;
@@ -720,15 +788,33 @@ private:
             }
             rows.push_back(std::move(item));
         }
-        if (rows.empty()) m_rsWindowAddr = m_rsListAddr = 0;
+        if (!useStackingMatch) m_bestRow = bestPriceRow;
+        if (rows.empty()) {
+            m_rsWindowAddr = m_rsListAddr = 0;
+            m_hasPanelClip = false;
+        }
     }
 
     void DrawPanelRows(ImDrawList* dl, const std::vector<RowItem>& rows, int bestIdx) {
+        auto inViewport = [&](const RowItem& r) {
+            if (!m_hasPanelClip) return true;
+            const float cx = r.x + r.w * 0.5f;
+            const float cy = r.y + r.h * 0.5f;
+            return cx >= m_panelClipX0 && cx <= m_panelClipX1 &&
+                   cy >= m_panelClipY0 && cy <= m_panelClipY1;
+        };
 
         // Align all price pills into one clean vertical column to the right of the rows
         float colX = 0.0f;
+        bool hasVisible = false;
         for (const auto& r : rows) {
+            if (!inViewport(r)) continue;
             colX = (std::max)(colX, r.x + r.w + 10.0f);
+            hasVisible = true;
+        }
+        if (!hasVisible) {
+            if (!m_hasPanelClip) return;
+            colX = m_panelClipX1 + 10.0f;
         }
 
         const float lineH = ImGui::GetTextLineHeight();
@@ -740,6 +826,7 @@ private:
 
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& r = rows[i];
+            if (!inViewport(r)) continue;
             const bool isBest = i == bestIdx;
 
             if (isBest) {
@@ -843,6 +930,45 @@ private:
                 dl->AddRectFilled(pmin, pmax, IM_COL32(65, 215, 105, 240), 4.0f);
                 dl->AddText(ImVec2(pmin.x + 6.0f, pmin.y + 2.0f), IM_COL32(10, 24, 14, 255), bestBadge);
             }
+        }
+
+        if (m_hasPanelClip && bestIdx >= 0 && bestIdx < static_cast<int>(rows.size()) && !inViewport(rows[bestIdx])) {
+            const auto& br = rows[bestIdx];
+            const bool isAbove = (br.y + br.h * 0.5f) < m_panelClipY0;
+            std::string priceStr;
+            if (br.priced) {
+                char buf[32];
+                if (br.totalDiv >= 0.01f) std::snprintf(buf, sizeof(buf), "%.2f div", br.totalDiv);
+                else if (br.totalChaos > 0.0f) std::snprintf(buf, sizeof(buf), "%.1f c", br.totalChaos);
+                else std::snprintf(buf, sizeof(buf), "%.3f div", br.totalDiv);
+                priceStr = buf;
+            }
+            const std::string text = priceStr.empty()
+                ? ("BEST  " + br.label)
+                : ("BEST  " + br.label + "  (" + priceStr + ")");
+            const ImVec2 tsz = ImGui::CalcTextSize(text.c_str());
+            const float padX = 10.0f;
+            const float padY = 5.0f;
+            const float triW = 9.0f;
+            const float gap = 6.0f;
+            const float pillW = padX * 2.0f + triW + gap + tsz.x;
+            const float pillH = padY * 2.0f + lineH;
+            const float px = (std::max)(m_panelClipX0, m_panelClipX1 - pillW);
+            const float py = isAbove ? (m_panelClipY0 - pillH - 6.0f) : (m_panelClipY1 + 6.0f);
+            const float clampedPy = std::clamp(py, 4.0f, (std::max)(4.0f, ImGui::GetIO().DisplaySize.y - pillH - 4.0f));
+            const ImVec2 pmin(px, clampedPy);
+            const ImVec2 pmax(px + pillW, clampedPy + pillH);
+            dl->AddRectFilled(pmin, pmax, IM_COL32(16, 44, 24, 242), 6.0f);
+            dl->AddRect(pmin, pmax, IM_COL32(80, 240, 120, 245), 6.0f, 0, 1.8f);
+            const float cx = pmin.x + padX + triW * 0.5f;
+            const float cy = pmin.y + pillH * 0.5f;
+            const ImU32 arrowCol = IM_COL32(80, 245, 125, 255);
+            if (isAbove) {
+                dl->AddTriangleFilled(ImVec2(cx, cy - 4.0f), ImVec2(cx - 4.5f, cy + 3.5f), ImVec2(cx + 4.5f, cy + 3.5f), arrowCol);
+            } else {
+                dl->AddTriangleFilled(ImVec2(cx, cy + 4.0f), ImVec2(cx - 4.5f, cy - 3.5f), ImVec2(cx + 4.5f, cy - 3.5f), arrowCol);
+            }
+            dl->AddText(ImVec2(pmin.x + padX + triW + gap, pmin.y + padY), IM_COL32(120, 255, 150, 255), text.c_str());
         }
     }
 
@@ -1279,6 +1405,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.3.2",
+    "1.3.3",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

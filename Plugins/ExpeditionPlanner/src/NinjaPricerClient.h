@@ -108,7 +108,14 @@ public:
 
         // Fallback to host poe2scout database (useful for unique items not in exchange API)
         if (ctx) {
-            const PluginSDK::PriceResult p = ctx->Prices.LookupPrice(name);
+            PluginSDK::PriceResult p = ctx->Prices.LookupPrice(name);
+            if (!p.found && name.find("\xE2\x80\x99") != std::string::npos) {
+                std::string ascii = name;
+                for (size_t pos = 0; (pos = ascii.find("\xE2\x80\x99", pos)) != std::string::npos; ++pos) {
+                    ascii.replace(pos, 3, "'");
+                }
+                p = ctx->Prices.LookupPrice(ascii);
+            }
             if (p.found && p.chaos > 0.0f) {
                 const PluginSDK::PriceRates rates = ctx->Prices.GetRates();
                 res.found     = true;
@@ -154,8 +161,16 @@ private:
     static std::string NormalizeKey(const std::string& s) {
         std::string out;
         out.reserve(s.size());
-        for (unsigned char c : s) {
+        for (size_t i = 0; i < s.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
             if (c == '\r' || c == '\n') continue;
+            if (c == 0xE2 && i + 2 < s.size() &&
+                static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+                static_cast<unsigned char>(s[i + 2]) == 0x99) {
+                out.push_back('\'');
+                i += 2;
+                continue;
+            }
             out.push_back(static_cast<char>(std::tolower(c)));
         }
         while (!out.empty() && out.front() == ' ') out.erase(out.begin());

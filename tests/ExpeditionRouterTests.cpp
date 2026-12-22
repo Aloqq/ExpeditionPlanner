@@ -177,31 +177,63 @@ static void SameCountAndPlacementBudget() {
 
 static void Lifecycle() {
     Fixture f;
+    f.snap.Entities.erase(f.snap.Entities.begin()); // No detonator seen yet.
     f.Station(5, 565, 500, 3);
     f.Reward(5, "Reward", 100);
-    f.snap.Entities[0].IsSleeping = true;
-    f.snap.Entities.push_back(Entity(55, L"ExpeditionPlacementIndicator", 565, 500));
-    CHECK(!f.Run().canPlan && f.analyzer.LastPlan().route.empty());
-    f.snap.Entities.pop_back();
-    f.snap.Entities[0].IsSleeping = false;
-    f.snap.Player.GridPositionX = 1;
-    CHECK(!f.Run().canPlan);
-    f.snap.Player.GridPositionX = 500;
-    CHECK(!f.Run().route.empty() && !f.analyzer.LastPlan().hasIndicator);
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasExpedition && !p.hasDetonator && !p.canPlan && p.route.empty());
+    }
+    auto det = Entity(2, L"Metadata/MiscellaneousObjects/Expedition/ExpeditionDetonator", 500, 500);
+    det.IsSleeping = true;
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
+    auto sleepingInd = Entity(55, L"ExpeditionPlacementIndicator", 565, 500);
+    sleepingInd.IsSleeping = true;
+    f.snap.Entities.push_back(sleepingInd);
+    {
+        const auto& p = f.Run();
+        CHECK(p.canPlan && !p.route.empty() && !p.hasIndicator);
+    }
+    f.snap.Entities.pop_back(); // Remove sleeping indicator.
+    f.snap.Player.GridPositionX = 1; // Far from detonator (~499 units away).
     f.snap.Entities.push_back(Entity(50, L"ExpeditionPlacementIndicator", 565, 500));
-    CHECK(f.Run().hasIndicator);
+    {
+        const auto& p = f.Run();
+        CHECK(p.canPlan && !p.route.empty() && p.hasIndicator);
+    }
+    // Detonator leaves snapshot while player is far away: cache preserves route.
+    f.snap.Entities.erase(f.snap.Entities.begin());
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasDetonator && p.canPlan && !p.route.empty());
+    }
+    // Restore detonator near player and verify bomb placement, far persistence, and undo.
+    f.snap.Player.GridPositionX = 500;
+    det.IsSleeping = false;
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
     f.snap.Entities.push_back(Entity(51, L"ExpeditionExplosive", 565, 500));
     CHECK(f.Run().route.empty() && f.analyzer.LastPlan().placedBombs.size() == 1);
     CHECK(f.analyzer.LastPlan().totalRouteDiv == 1 && f.analyzer.LastPlan().runeshapes[0].inRoute);
     f.snap.Entities.back() = Entity(52, L"ExpeditionExplosive", 440, 500);
     CHECK(!f.Run().route.empty() && f.analyzer.LastPlan().route.front().index == 2);
+    // Detonator leaves snapshot while player is far away with an active bomb.
+    f.snap.Player.GridPositionX = 1;
+    f.snap.Entities.erase(f.snap.Entities.begin());
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasDetonator && p.canPlan && p.placedBombs.size() == 1 && !p.route.empty());
+    }
+    // Back next to where the missing detonator was: prune it.
+    f.snap.Player.GridPositionX = 500;
+    f.snap.Entities.pop_back(); // Undo bomb 52.
+    f.snap.Entities.pop_back(); // Remove indicator 50.
+    CHECK(f.Run().route.empty() && !f.analyzer.LastPlan().hasDetonator && !f.analyzer.LastPlan().canPlan);
+    f.snap.Entities.insert(f.snap.Entities.begin(), det);
+    CHECK(!f.Run().route.empty());
+    f.snap.Entities.push_back(Entity(52, L"ExpeditionExplosive", 440, 500));
+    CHECK(!f.Run().route.empty() && f.analyzer.LastPlan().route.front().index == 2);
     f.snap.Entities.pop_back();
     CHECK(f.Run().route.front().index == 1);
-    f.snap.Entities.pop_back();
-    f.snap.Entities.erase(f.snap.Entities.begin());
-    CHECK(f.Run().route.empty() && !f.analyzer.LastPlan().hasDetonator);
-    f.snap.Entities.push_back(Entity(2, L"ExpeditionDetonator", 500, 500));
-    CHECK(!f.Run().route.empty());
     stations[0].completed = 1; // count did not change
     CHECK(!f.Run().hasExpedition && f.analyzer.LastPlan().route.empty());
     stations.clear();
