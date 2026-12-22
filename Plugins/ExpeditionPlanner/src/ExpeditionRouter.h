@@ -1191,6 +1191,7 @@ private:
                 if (a.holeCount != b.holeCount) return a.holeCount < b.holeCount;
             }
             if (a.bestDiv != b.bestDiv) return a.bestDiv > b.bestDiv;
+            if (a.bestChaos != b.bestChaos) return a.bestChaos > b.bestChaos;
             return a.distFromStart < b.distFromStart;
         });
 

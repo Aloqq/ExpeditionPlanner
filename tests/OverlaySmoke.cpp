@@ -37,7 +37,7 @@ static const char* FakeUiString(uintptr_t node) {
     }
 }
 static int FakeUiIsVisible(uintptr_t node) {
-    if (!panelMode) return 1;
+    if (!panelMode) return node == 1002 ? 0 : 1;
     return node == 1004 ? 0 : 1;
 }
 static int FakeUiRead(uintptr_t node, UiElementAbi* e) {
@@ -114,6 +114,19 @@ int main(int argc, char** argv) {
         CHECK(PlannerUi::Panel::Total(p.totalRouteDiv, v.routeChaos, v.routePriced, v.hits) == "1.00 div");
         CHECK(PlannerUi::Panel::Total(0, 0, 0, 2) == "?");
         CHECK(PlannerUi::Panel::Price(.0001f, .001f) == "<0.1 c");
+        std::vector<PlannerUi::PanelCombo> combos = {
+            { "Unpriced",   0.f,   0.f,   false, false },
+            { "ChaosOnly",  0.f,   12.f,  true,  false },
+            { "LowDiv",     0.15f, 15.f,  true,  false },
+            { "HighDiv",    2.50f, 250.f, true,  true  },
+            { "MidChaos",   0.15f, 19.f,  true,  false },
+        };
+        PlannerUi::Panel::SortCombos(combos);
+        CHECK(combos[0].label == "HighDiv");
+        CHECK(combos[1].label == "MidChaos");
+        CHECK(combos[2].label == "LowDiv");
+        CHECK(combos[3].label == "ChaosOnly");
+        CHECK(combos[4].label == "Unpriced");
     }
     HMODULE dll = LoadLibraryA(argv[1]);
     CHECK(dll);
@@ -351,7 +364,7 @@ int main(int argc, char** argv) {
         uhtredLookups = 0;
         ++area;
         for (int i = 0; i < 6; ++i) frame();
-        CHECK(uhtredLookups > 0 && verifyPanelBg());
+        CHECK(uhtredLookups > 0 && verifyPanelBg() && window->Active);
 
         // 3) Zero stations returned by host (exact post-detonation screenshot 2 case).
         noStations = true;
@@ -359,11 +372,16 @@ int main(int argc, char** argv) {
         uhtredLookups = 0;
         ++area;
         for (int i = 0; i < 6; ++i) frame();
-        CHECK(uhtredLookups > 0 && verifyPanelBg());
+        CHECK(uhtredLookups > 0 && verifyPanelBg() && window->Active);
 
+        // 4) Closing the panel hides the window again when the expedition is finished.
         panelMode = false;
         noStations = false;
-        std::printf("Runeshape panel post-detonation, hidden-container BFS, viewport clip & off-screen BEST checks passed.\n");
+        completed = true;
+        std::this_thread::sleep_for(milliseconds(120));
+        for (int i = 0; i < 3; ++i) frame();
+        CHECK(!window->Active);
+        std::printf("Runeshape panel post-detonation, hidden-container BFS, viewport clip, sorted mini list & off-screen BEST checks passed.\n");
     }
     ++area;
     completed = placing = false;

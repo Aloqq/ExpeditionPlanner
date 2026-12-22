@@ -7,10 +7,19 @@
 namespace PlannerUi {
 namespace I18n = PluginSDK::I18n;
 
+struct PanelCombo {
+    std::string label;
+    float totalDiv = 0.f;
+    float totalChaos = 0.f;
+    bool priced = false;
+    bool isBest = false;
+};
+
 struct WindowState {
     std::optional<ImVec2> nextPosition;
     ImVec2 dragOrigin{};
     bool dragging = false;
+    bool showCombos = true;
     bool showRunes = true;
     bool showOther = true;
 };
@@ -26,6 +35,7 @@ struct Panel {
     std::function<ImTextureID(int)> runeIcon;
     bool& diagnostics;
     bool& logRequested;
+    const std::vector<PanelCombo>& panelCombos;
 
     const float u = (std::max)(1.f, ImGui::GetFontSize() / 15.f);
     bool capture = false;
@@ -133,6 +143,16 @@ struct Panel {
         return v;
     }
 
+    static void SortCombos(std::vector<PanelCombo>& combos) {
+        std::stable_sort(combos.begin(), combos.end(), [](const PanelCombo& a, const PanelCombo& b) {
+            if (a.priced != b.priced) return a.priced;
+            if (a.totalDiv != b.totalDiv) return a.totalDiv > b.totalDiv;
+            if (a.totalChaos != b.totalChaos) return a.totalChaos > b.totalChaos;
+            if (a.isBest != b.isBest) return a.isBest;
+            return false;
+        });
+    }
+
     static std::string Price(float div, float chaos) {
         if (div >= .01f) return Number(div, 2)+" div";
         if (chaos > 0) return chaos < .1f ? "<0.1 c" : Number(chaos, 1)+" c";
@@ -147,7 +167,10 @@ struct Panel {
     }
 
     void Mini(const Valuation& v) {
-        const auto progress = v.count ? Total(v.mapDiv, v.mapChaos, v.priced, v.count) : Progress();
+        const auto progress = v.count ? Total(v.mapDiv, v.mapChaos, v.priced, v.count)
+            : (!panelCombos.empty() && panelCombos[0].priced
+                ? Price(panelCombos[0].totalDiv, panelCombos[0].totalChaos)
+                : Progress());
         const ImVec2 size{(std::max)(80.f*u, Width(progress)+54.f*u), 34.f*u};
         const auto pos = OnScreen({settings.MiniX, settings.MiniY}, size);
         ImGui::SetNextWindowPos(pos);
@@ -256,14 +279,19 @@ struct Panel {
         const auto p = ImGui::GetWindowPos();
         auto* dl = ImGui::GetWindowDrawList();
         const float mid = p.x + width*.5f;
-        const bool targetsOnly = !v.count && total;
-        const auto mapText = targetsOnly ? std::to_string(total) : Total(v.mapDiv,v.mapChaos,v.priced,v.count);
-        const auto routeText = targetsOnly ? std::to_string(hits) : Total(plan.totalRouteDiv,v.routeChaos,v.routePriced,v.hits);
+        const bool combosOnly = !v.count && !panelCombos.empty();
+        const bool targetsOnly = !v.count && !combosOnly && total;
+        const auto mapText = combosOnly
+            ? (panelCombos[0].priced ? Price(panelCombos[0].totalDiv, panelCombos[0].totalChaos) : std::string("?"))
+            : (targetsOnly ? std::to_string(total) : Total(v.mapDiv,v.mapChaos,v.priced,v.count));
+        const auto routeText = combosOnly
+            ? std::to_string(panelCombos.size())
+            : (targetsOnly ? std::to_string(hits) : Total(plan.totalRouteDiv,v.routeChaos,v.routePriced,v.hits));
         Label(dl, p.x+12*u, p.y+44*u, muted, I18n::Tr("mini_map"));
         Label(dl, p.x+12*u, p.y+64*u, gold, Fit(mapText,width*.5f-17*u));
         dl->AddLine({mid,p.y+39*u}, {mid,p.y+71*u}, line);
         Label(dl, mid+12*u, p.y+44*u, muted, I18n::Tr("mini_route"));
-        const bool pending = analyzer.Searching() || !plan.canPlan;
+        const bool pending = !combosOnly && (analyzer.Searching() || !plan.canPlan);
         Label(dl, mid+12*u, p.y+64*u, pending ? muted : mint, pending ? (analyzer.Searching() ? "..." : "-") : Fit(routeText,width*.5f-17*u));
         ImGui::SetCursorPos({6*u,31*u});
         ImGui::InvisibleButton("##summary", {width-12*u,46*u});
@@ -288,7 +316,8 @@ struct Panel {
         const auto x = p.x+13*u, y = p.y+13*u;
         if (expanded) dl->AddTriangleFilled({x-5*u,y-3*u},{x+5*u,y-3*u},{x,y+3.5f*u},ink);
         else dl->AddTriangleFilled({x-3*u,y-5*u},{x-3*u,y+5*u},{x+3.5f*u,y},ink);
-        const auto counts = (!plan.canPlan || analyzer.Searching() ? "" : std::to_string(hits)+"/")+std::to_string(total);
+        const auto counts = hits < 0 ? std::to_string(total)
+            : ((!plan.canPlan || analyzer.Searching() ? "" : std::to_string(hits)+"/")+std::to_string(total));
         const float right = p.x+width-9*u;
         const float end = right-Width(note);
         Label(dl, x+12*u, y, ink, Fit(std::string(text)+"  "+counts, end-x-18*u));
@@ -527,10 +556,12 @@ struct Panel {
             hits += row.hits;
             total += row.total;
         }
+        const int comboCount = static_cast<int>(panelCombos.size());
         const float width = std::floor(292*u);
-        const int list = (v.count ? 27 + (state.showRunes ? 44*v.count+4 : 0) : 0) +
+        const int list = (comboCount ? 27 + (state.showCombos ? 24*comboCount+4 : 0) : 0) +
+                           (v.count ? 27 + (state.showRunes ? 44*v.count+4 : 0) : 0) +
                            (total ? 27 + (state.showOther ? 23*rows : 0) : 0) +
-                           (!v.count && !total ? 46 : 0) + (diagnostics ? 106 : 0);
+                           (!comboCount && !v.count && !total ? 46 : 0) + (diagnostics ? 106 : 0);
         const float h = std::floor((123.f+list)*u);
         const auto vp = ImGui::GetMainViewport();
         const float height = (std::min)({h, 445*u, (std::max)(184*u,vp->WorkSize.y-18*u)});
@@ -557,6 +588,53 @@ struct Panel {
             ImGui::SetCursorPos({7*u,78*u});
             if (ImGui::BeginChild("##rewards",{width-14*u,height-121*u},0,ImGuiWindowFlags_NoBackground)) {
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
+                if (comboCount) {
+                    const std::string bestNote = panelCombos[0].priced
+                        ? ("BEST " + Price(panelCombos[0].totalDiv, panelCombos[0].totalChaos)) : std::string();
+                    Section("##combos",I18n::Tr("mini_combos"),-1,comboCount,state.showCombos,bestNote,mint);
+                    if (state.showCombos) {
+                        for (int i = 0; i < comboCount; ++i) {
+                            const auto& c = panelCombos[i];
+                            ImGui::PushID(i);
+                            const auto rp = ImGui::GetCursorScreenPos();
+                            const float rw = ImGui::GetContentRegionAvail().x;
+                            const float rh = 24*u;
+                            const float cy = rp.y + rh*0.5f;
+                            ImGui::InvisibleButton("##combo", {rw, rh});
+                            if (ImGui::IsItemVisible()) {
+                                auto* dl = ImGui::GetWindowDrawList();
+                                const bool top = (i == 0) && (c.priced || c.isBest);
+                                if (top) {
+                                    dl->AddRectFilled(rp, {rp.x+rw, rp.y+rh}, IM_COL32(36, 92, 54, 110));
+                                    dl->AddRectFilled(rp, {rp.x+3*u, rp.y+rh}, IM_COL32(80, 240, 120, 255));
+                                }
+                                if (ImGui::IsItemHovered())
+                                    dl->AddRectFilled(rp, {rp.x+rw, rp.y+rh}, hover, 3*u);
+                                const std::string rank = "#" + std::to_string(i + 1);
+                                const std::string priceText = Price(c.totalDiv, c.totalChaos);
+                                const float rankX = rp.x + 7*u;
+                                const float labelX = rankX + Width(rank) + 7*u;
+                                const float priceX = rp.x + rw - 7*u - Width(priceText);
+                                Label(dl, rankX, cy, top ? mint : muted, rank);
+                                Label(dl, labelX, cy, c.priced ? ink : muted, Fit(c.label, priceX - labelX - 6*u));
+                                Label(dl, priceX, cy, top ? mint : (c.priced ? gold : muted), priceText);
+                                dl->AddLine({rp.x+3*u, rp.y+rh-1}, {rp.x+rw-3*u, rp.y+rh-1}, line);
+                                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                                    std::string tip = c.label;
+                                    if (c.priced) {
+                                        tip += "\n" + Number(c.totalDiv, 2) + " div";
+                                        if (c.totalChaos > 0.f) tip += " (" + Number(c.totalChaos, 1) + " c)";
+                                    } else {
+                                        tip += "\n" + std::string(I18n::Tr("rs_no_price"));
+                                    }
+                                    Tip(tip);
+                                }
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::Dummy({1,4*u});
+                    }
+                }
                 if (v.count) {
                     const bool farm = WorthFarming(v);
                     std::string note = plan.stacking ? I18n::TrF("mini_weight", {{"n",std::to_string(v.weight)}}) :
@@ -584,7 +662,7 @@ struct Panel {
                     }
                 }
                 ImGui::PopStyleVar();
-                if (!v.count && !total) ImGui::TextWrapped("%s",I18n::Tr("rs_empty"));
+                if (!comboCount && !v.count && !total) ImGui::TextWrapped("%s",I18n::Tr("rs_empty"));
                 if (diagnostics) {
                     ImGui::Separator();
                     ImGui::TextUnformatted(I18n::TrF("diag_header", {{"count",std::to_string(plan.targets.size())}}).c_str());

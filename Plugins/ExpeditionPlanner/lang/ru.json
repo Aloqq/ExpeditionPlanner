@@ -87,6 +87,7 @@
   "win_stack": "Накопление рун · Монолитов на пути {count}",
   "stack_recipe": "Перенос {runes} · Вес {weight}",
   "mini_map": "На карте",
+  "mini_combos": "Комбинации",
   "mini_route": "В маршруте",
   "mini_runes": "Руны",
   "mini_other": "Другие цели",

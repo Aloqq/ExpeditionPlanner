@@ -87,6 +87,7 @@
   "win_stack": "Rune stacking · {count} remnants in route",
   "stack_recipe": "Propagation {runes} · Weight {weight}",
   "mini_map": "On map",
+  "mini_combos": "Combinations",
   "mini_route": "On route",
   "mini_runes": "Runes",
   "mini_other": "Other targets",

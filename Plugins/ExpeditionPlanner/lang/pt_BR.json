@@ -107,5 +107,6 @@
   "win_ground_guide": "Ground guide",
   "win_place_debug": "Placement debug",
   "win_step_mode": "Step-by-step",
-  "win_stats": "{mode} | Charges: {used}/{max} (placed: {placed}) | Range: {step} | Radius: {rad} | Detonator: {det}"
+  "win_stats": "{mode} | Charges: {used}/{max} (placed: {placed}) | Range: {step} | Radius: {rad} | Detonator: {det}",
+  "mini_combos": "Combinações"
 }

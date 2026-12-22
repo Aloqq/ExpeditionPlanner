@@ -15,6 +15,7 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "diag_more", "... and {count} more (full list in route_debug.log)" },
     { "diag_paths", "Path diagnostics" },
     { "mini_close", "Close" },
+    { "mini_combos", "Combinations" },
     { "mini_farm", "FARM" },
     { "mini_map", "On map" },
     { "mini_minimize", "Minimize" },

@@ -344,25 +344,28 @@ public:
                 DrawRuneshapePanelPrices(bg, allowProbe, fastDiscover);
             }
         }
-        if (!plan.hasExpedition) {
+        const bool hasPanelCombos = !m_sortedCombos.empty();
+        if (!plan.hasExpedition && !hasPanelCombos) {
             SetWantsInput(false);
             return;
         }
 
-        if (m_settings.AutoShowOnExpedition && m_lastAutoShownArea != snap.AreaChangeCounter) {
-            m_lastAutoShownArea = snap.AreaChangeCounter;
-            m_settings.ShowOverlayWindow = true;
-        }
-
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        if (bg) {
-            if (m_settings.DrawRouteOnLargeMap && ctx()->Render.GetLargeMapTransform().IsVisible) {
-                DrawLargeMapOverlay(bg, snap, plan);
+        if (plan.hasExpedition) {
+            if (m_settings.AutoShowOnExpedition && m_lastAutoShownArea != snap.AreaChangeCounter) {
+                m_lastAutoShownArea = snap.AreaChangeCounter;
+                m_settings.ShowOverlayWindow = true;
             }
-            // Sleeping entities and a previous chain are never evidence that
-            // the player is currently placing a charge.
-            if (m_settings.DrawRouteInWorld && plan.canPlan && plan.hasIndicator) {
-                DrawWorldOverlay(bg, plan);
+
+            ImDrawList* bg = ImGui::GetBackgroundDrawList();
+            if (bg) {
+                if (m_settings.DrawRouteOnLargeMap && ctx()->Render.GetLargeMapTransform().IsVisible) {
+                    DrawLargeMapOverlay(bg, snap, plan);
+                }
+                // Sleeping entities and a previous chain are never evidence that
+                // the player is currently placing a charge.
+                if (m_settings.DrawRouteInWorld && plan.canPlan && plan.hasIndicator) {
+                    DrawWorldOverlay(bg, plan);
+                }
             }
         }
 
@@ -400,6 +403,7 @@ private:
         m_rsWindowAddr = m_rsListAddr = 0;
         m_rsScan = {};
         m_panelRows.clear();
+        m_sortedCombos.clear();
         m_bestRow = -1;
         m_panelList = 0;
         m_hasPanelClip = false;
@@ -647,6 +651,7 @@ private:
             m_rsWindowAddr  = 0;
             m_rsListAddr    = 0;
             m_panelRows.clear();
+            m_sortedCombos.clear();
             m_bestRow = -1;
             m_panelList = 0;
             m_hasPanelClip = false;
@@ -657,6 +662,7 @@ private:
             const uintptr_t listAddr = FindRuneshapeList(fastDiscover);
             if (!listAddr) {
                 m_panelRows.clear();
+                m_sortedCombos.clear();
                 m_bestRow = -1;
                 m_panelList = 0;
                 m_hasPanelClip = false;
@@ -684,6 +690,7 @@ private:
         std::string label;
     };
     std::vector<RowItem> m_panelRows;
+    std::vector<PlannerUi::PanelCombo> m_sortedCombos;
     int m_bestRow = -1;
     uintptr_t m_panelList = 0;
     bool  m_hasPanelClip = false;
@@ -789,9 +796,17 @@ private:
             rows.push_back(std::move(item));
         }
         if (!useStackingMatch) m_bestRow = bestPriceRow;
+        m_sortedCombos.clear();
         if (rows.empty()) {
             m_rsWindowAddr = m_rsListAddr = 0;
             m_hasPanelClip = false;
+        } else {
+            m_sortedCombos.reserve(rows.size());
+            for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+                const auto& r = rows[i];
+                m_sortedCombos.push_back({ r.label, r.totalDiv, r.totalChaos, r.priced, i == m_bestRow });
+            }
+            PlannerUi::Panel::SortCombos(m_sortedCombos);
         }
     }
 
@@ -1038,7 +1053,8 @@ private:
     void DrawPlannerWindow(const ExpRouter::PlanResult& plan) {
         m_icons.BeginFrame(ctx()->D3DDevice);
         PlannerUi::Panel panel{m_panelState, m_settings, m_analyzer, plan, m_ninja,
-                               [this](int id) { return m_icons.Get(id); }, m_showDiagEntities, m_logRequested};
+                               [this](int id) { return m_icons.Get(id); }, m_showDiagEntities, m_logRequested,
+                               m_sortedCombos};
         SetWantsInput(panel.Draw());
     }
 
@@ -1405,6 +1421,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.3.4",
+    "1.3.5",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")
