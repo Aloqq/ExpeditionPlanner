@@ -11,6 +11,7 @@ using namespace std::chrono;
 
 static std::vector<RuneshapeAbi> stations;
 static std::unordered_map<uint64_t, std::vector<RuneshapeRewardAbi>> recipes;
+static std::vector<AreaModInfo> areaMods;
 static PluginSDK::Entity Entity(uint32_t id, const wchar_t* path, float x, float y,
                                 PluginSDK::EntityType type = PluginSDK::EntityType::Renderable) {
     PluginSDK::Entity e;
@@ -25,6 +26,8 @@ static PluginSDK::Entity Entity(uint32_t id, const wchar_t* path, float x, float
 
 struct Fixture {
     PluginSDK::Context ctx;
+    HostAbi host{};
+    GameServiceAbi game{};
     RuneshapeServiceAbi runes{};
     PricesServiceAbi prices{};
     NinjaPricerClient ninja;
@@ -35,6 +38,17 @@ struct Fixture {
     Fixture() {
         stations.clear();
         recipes.clear();
+        areaMods.clear();
+        host.size_bytes = sizeof(host);
+        host.enumerate_area_mods_ex = [](PsdkAreaModExVisitorFn cb, void* data) {
+            for (const auto& m : areaMods) {
+                AreaModAbi abi{};
+                abi.stat_id = m.statId.c_str();
+                abi.value = m.value;
+                abi.text = m.text.c_str();
+                if (!cb(&abi, data)) break;
+            }
+        };
         runes.enumerate_runeshapes = [](PsdkRuneshapeVisitorFn cb, void* data) {
             for (const auto& rs : stations) cb(&rs, data);
         };
@@ -42,8 +56,9 @@ struct Fixture {
             for (const auto& rw : recipes[id]) cb(&rw, data);
         };
         prices.get_rates = [](float* divine, float* exalt) { *divine = 100; *exalt = 1; };
-        ctx.Prices.Init(&prices, nullptr);
-        ctx.Runeshape.Init(&runes, nullptr);
+        ctx.Game.Init(&game, &host);
+        ctx.Prices.Init(&prices, &host);
+        ctx.Runeshape.Init(&runes, &host);
         snap.AreaChangeCounter = 1;
         snap.CurrentAreaName = "Map";
         snap.Player = Entity(1, L"Player", 500, 500);
@@ -297,6 +312,90 @@ static void NoStationsAndCancellation() {
     CHECK(!f.Run().hasExpedition && f.analyzer.LastPlan().route.empty());
 }
 
+static void FarAwayPersistenceAndDelayedDetonation() {
+    Fixture f;
+    f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
+    f.Station(10, 760, 500, 3);
+    f.Reward(10, "Far prize", 100);
+    f.snap.Entities.push_back(Entity(60, L"ExpeditionExplosive", 560, 500));
+    f.snap.Entities.push_back(Entity(61, L"ExpeditionExplosive", 630, 500));
+    f.snap.Entities.push_back(Entity(62, L"ExpeditionExplosive", 700, 500));
+    CHECK(f.Run().placedBombs.size() == 3);
+
+    // Player walks ~1.5 screens (120 units) away from detonator & bomb 60; they leave snapshot.
+    f.snap.Player.GridPositionX = 760;
+    f.snap.Entities.erase(f.snap.Entities.begin()); // Detonator at 500 leaves bubble (dist 260)
+    f.snap.Entities.erase(std::remove_if(f.snap.Entities.begin(), f.snap.Entities.end(),
+        [](const auto& e) { return e.Id == 60 || e.Id == 61; }), f.snap.Entities.end()); // dist 200 & 130
+    {
+        const auto& p = f.Run();
+        CHECK(p.hasDetonator && p.canPlan && p.placedBombs.size() == 3);
+    }
+
+    // Delayed detonation: bomb 62 vanishes in frame N while player is nearby,
+    // monster spawns in frame N+1 -> must still mark expedition finished.
+    f.snap.Player.GridPositionX = 700;
+    f.snap.Entities.erase(std::remove_if(f.snap.Entities.begin(), f.snap.Entities.end(),
+        [](const auto& e) { return e.Id == 62; }), f.snap.Entities.end());
+    CHECK(f.Run().canPlan); // Bomb vanished without monster yet (could be Undo).
+    f.snap.Entities.push_back(Entity(70, L"Metadata/Monsters/LeagueExpeditionNew/Monster", 705, 500,
+                                     PluginSDK::EntityType::Monster));
+    {
+        const auto& p = f.Run();
+        CHECK(!p.hasExpedition && !p.canPlan && p.route.empty());
+    }
+}
+
+static void RemnantRarityAndNonPropagatingRunes() {
+    Fixture f;
+    f.settings.ActivePreset = RoutePreset::RuneStacking;
+    f.snap.CurrentAreaName = "ExpeditionLogBook_Atoll";
+
+    // Station 10: strong non-propagating runes (comboWeight=180, no propagation slot).
+    f.Station(10, 580, 500, 4);
+    f.Reward(10, "Weak prop", 1, "Cold", 5);
+    f.Reward(10, "Strong local", 1, "", 180);
+
+    // Station 11: weak propagating rune (comboWeight=5).
+    f.Station(11, 420, 500, 4, 0);
+    f.Reward(11, "Weak prop 2", 1, "Time", 5);
+
+    // Expedition Remnant (Relic) nearby.
+    f.snap.Entities.push_back(Entity(20, L"Metadata/Terrain/Leagues/Expedition/ExpeditionRelic",
+                                     500, 560, PluginSDK::EntityType::ExpeditionRemnant));
+    {
+        const auto& p = f.Run();
+        // Strong non-propagating recipe wins over weak propagating recipe, and station 10 goes first.
+        CHECK(p.runeshapes[0].entityId == 10 && p.runeshapes[0].bestName == "Strong local");
+        CHECK(Dist2D(p.route[0].gridX, p.route[0].gridY, 580, 500) <= p.effective.blastR);
+        // Without RemnantRarityNode, Relic is excluded in RuneStacking.
+        CHECK(p.coveredRelics == 0);
+    }
+
+    // Enable Atlas +50% Rarity per Remnant node: Relic is now included even in RuneStacking.
+    f.settings.RemnantRarityNode = true;
+    f.analyzer.InvalidateRoute();
+    {
+        const auto& p = f.Run();
+        CHECK(p.remnantRarityActive && p.coveredRelics == 1);
+    }
+}
+
+static void AutoAreaModsScaling() {
+    Fixture f;
+    areaMods.push_back({ "expedition_explosive_area_of_effect_+%", 44, "44% increased Explosive Area of Effect" });
+    areaMods.push_back({ "expedition_explosive_placement_range_+%", 20, "20% increased Explosive Placement Range" });
+    areaMods.push_back({ "expedition_remnant_item_rarity_+%", 50, "50% increased Rarity of Items per Remnant" });
+    f.snap.Entities.push_back(Entity(20, L"Metadata/Terrain/Leagues/Expedition/ExpeditionRelic",
+                                     550, 500, PluginSDK::EntityType::ExpeditionRemnant));
+    const auto& p = f.Run();
+    // sqrt(1.44) = 1.2 -> 35 * 1.2 = 42.0
+    CHECK(std::fabs(p.effective.blastR - 42.0f) < 0.1f);
+    // 107.5 * 1.2 = 129.0
+    CHECK(std::fabs(p.effective.maxStep - 129.0f) < 0.1f);
+    CHECK(p.effective.hasRemnantRarityMod && p.remnantRarityActive);
+}
+
 int main() {
     try {
         RewardsAndOverrides();
@@ -306,6 +405,9 @@ int main() {
         FinishedLogbookAndSecondEncounter();
         DetonationKeepsUnclaimedRecipes();
         NoStationsAndCancellation();
+        FarAwayPersistenceAndDelayedDetonation();
+        RemnantRarityAndNonPropagatingRunes();
+        AutoAreaModsScaling();
         std::cout << "All router tests passed.\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

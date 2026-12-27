@@ -180,6 +180,8 @@ public:
                             I18n::Tr("set_auto_mods_tip"));
         routeDirty |= Check(I18n::Tr("set_include_sleeping"), "includeSleeping", &m_settings.IncludeSleeping,
               I18n::Tr("set_include_sleeping_tip"));
+        routeDirty |= Check(I18n::Tr("set_remnant_rarity"), "remnantRarity", &m_settings.RemnantRarityNode,
+              I18n::Tr("set_remnant_rarity_tip"));
 
         if (Disclosure(I18n::Tr("set_manual_adv"), "##manual_chain", &m_manualChainOpen)) {
             ImGui::BeginDisabled(m_settings.AutoCalcParams);
@@ -362,8 +364,11 @@ public:
                     DrawLargeMapOverlay(bg, snap, plan);
                 }
                 // Sleeping entities and a previous chain are never evidence that
-                // the player is currently placing a charge.
-                if (m_settings.DrawRouteInWorld && plan.canPlan && plan.hasIndicator) {
+                // the player is currently placing a charge. Once at least one bomb
+                // is placed, keep showing the next ground guide even if the cursor
+                // indicator momentarily despawns while walking ahead.
+                if (m_settings.DrawRouteInWorld && plan.canPlan &&
+                    (plan.hasIndicator || !plan.placedBombs.empty())) {
                     DrawWorldOverlay(bg, plan);
                 }
             }
@@ -1421,6 +1426,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "ExpeditionPlanner",
     "Expedition Planner",
-    "1.3.5",
+    "1.3.6",
     "Aloq",
     "Priced Runeshape tiers via poe.ninja and custom explosive chain planner.")

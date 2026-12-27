@@ -53,6 +53,8 @@
   "set_ninja_loading": "Loading prices from poe.ninja...",
   "set_ninja_ok": "League: {league} | Items: {count} | 1 div = {chaos} c",
   "set_ninja_title": "poe.ninja Price Check",
+  "set_remnant_rarity": "Atlas: +50% Rarity per Remnant",
+  "set_remnant_rarity_tip": "Includes Remnants in all presets (including Rune stacking) and prioritizes detonating them early in the chain.",
   "set_show_win": "Show planner window",
   "set_tier_a": "A-Tier (>= div)",
   "set_tier_b": "B-Tier (>= div)",

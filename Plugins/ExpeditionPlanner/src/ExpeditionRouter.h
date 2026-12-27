@@ -151,6 +151,8 @@ struct EffectiveParams {
     float pctCharges   = 0.0f;
     float pctStep      = 0.0f;
     float pctRadius    = 0.0f;
+    float pctArea      = 0.0f;
+    bool  hasRemnantRarityMod = false;
 };
 
 struct PlacedBomb {
@@ -180,6 +182,7 @@ struct PlanResult {
     bool        hasDetonator  = false;
     bool        canPlan       = false;
     bool        stacking      = false;
+    bool        remnantRarityActive = false;
     float       startX        = 0.0f;
     float       startY        = 0.0f;
     float       startZ        = 0.0f;
@@ -244,10 +247,23 @@ inline bool HasOpulence(std::string_view runes) {
     return names.find("opulence") != std::string::npos || names.find("opulent") != std::string::npos;
 }
 
+// Combined score for RuneStacking recipes: Opulence dominates, propagating
+// runes carry forward, and comboWeight captures all configured rune weights
+// (including valuable non-propagating runes).
+inline int StackingRecipeScore(const PricedReward& r) {
+    return (r.opulence ? 10000 : 0)
+         + r.propagatingCount * 50
+         + (r.propagatingHasRare ? 25 : 0)
+         + r.comboWeight;
+}
+
 // Only the dedicated ground-loot preset trades recipe value for propagation.
 inline bool BetterRecipe(const PricedReward& a, const PricedReward& b, bool stacking) {
     if (stacking) {
         if (a.opulence != b.opulence) return a.opulence;
+        const int sa = StackingRecipeScore(a);
+        const int sb = StackingRecipeScore(b);
+        if (sa != sb) return sa > sb;
         if (a.propagatingCount != b.propagatingCount) return a.propagatingCount > b.propagatingCount;
         if (a.comboWeight != b.comboWeight) return a.comboWeight > b.comboWeight;
         if (a.propagatingHasRare != b.propagatingHasRare) return a.propagatingHasRare;
@@ -289,7 +305,9 @@ inline std::string FormatDebugLog(const PlanResult& plan, const PlannerSettings&
         << " (mods: +charges=" << plan.effective.bonusCharges
         << " +" << plan.effective.pctCharges << "%"
         << " step+" << plan.effective.pctStep << "%"
-        << " rad+" << plan.effective.pctRadius << "%)\n";
+        << " rad+" << plan.effective.pctRadius << "%"
+        << " area+" << plan.effective.pctArea << "%"
+        << " remRarity=" << (plan.remnantRarityActive ? 1 : 0) << ")\n";
     out << "MinTargetDiv=" << s.MinTargetRuneshapeDiv << "\n";
     out << "Weights: Karui=" << s.WeightKaruiChest
         << " RareCurr=" << s.WeightRareCurrency
@@ -499,6 +517,7 @@ public:
         m_animatedCache.clear();
         m_seenTargets.clear();
         m_placedBombs.clear();
+        m_recentlyRemovedBombs.clear();
         ManualOverrides.clear();
         m_lastPlan = {};
         m_dirty = true;
@@ -726,17 +745,23 @@ public:
         }
 
         if (!diagnostics) m_diagEntities.clear();
+        // Use conservative near-player prune radii so walking 1.5+ screens away
+        // (where entities leave the active network bubble) never wipes cached
+        // detonators, targets, or placed bombs.
+        constexpr float kPruneTargetDist    = 85.0f;
+        constexpr float kPruneDetonatorDist = 65.0f;
+        constexpr float kPruneBombDist      = 85.0f;
         if (snap.Player.IsValid) {
             const auto removed = std::erase_if(m_cachedTargets, [&](const auto& entry) {
                 const auto& t = entry.second;
                 return !m_seenTargets.contains(entry.first) &&
-                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, t.gridX, t.gridY) < 180.f;
+                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, t.gridX, t.gridY) < kPruneTargetDist;
             });
             entityChanged |= removed != 0;
             const auto removedDet = std::erase_if(m_cachedDetonators, [&](const auto& entry) {
                 const auto& d = entry.second;
                 return !seenDetonators.contains(entry.first) &&
-                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, d.gridX, d.gridY) < 180.f;
+                       Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY, d.gridX, d.gridY) < kPruneDetonatorDist;
             });
             entityChanged |= removedDet != 0;
         }
@@ -775,7 +800,10 @@ public:
         }
         const uint32_t activeDetId = active ? active->entityId : 0;
         const bool switched = activeDetId != m_lastActiveDetId;
-        if (switched) m_placedBombs.clear();
+        if (switched) {
+            m_placedBombs.clear();
+            m_recentlyRemovedBombs.clear();
+        }
         m_lastActiveDetId = activeDetId;
         m_detonatorFound = active != nullptr;
         if (active) {
@@ -784,32 +812,53 @@ public:
             m_detZ = active->terrainZ;
         }
 
+        const auto nowTp = std::chrono::steady_clock::now();
+        std::erase_if(m_recentlyRemovedBombs, [&](const RemovedBomb& rb) {
+            return (nowTp - rb.removedAt) > std::chrono::seconds(12);
+        });
+
         // A spawned expedition monster or opened expedition chest confirms detonation.
+        // Check both live bombs that just vanished AND bombs removed within the last 12s,
+        // because explosives often despawn a few frames before monsters finish spawning.
         // Simply losing a charge can also mean Undo, so never latch on loss alone.
-        if (active && !m_hasIndicator && !m_placedBombs.empty()) {
+        if (active && !m_hasIndicator && (!m_placedBombs.empty() || !m_recentlyRemovedBombs.empty())) {
+            const float evidenceR = (std::max)(m_lastPlan.effective.blastR * 1.5f, 80.0f);
             for (const auto& object : detonationEvidence) {
-                if (std::any_of(m_placedBombs.begin(), m_placedBombs.end(), [&](const auto& entry) {
+                const bool hitPlaced = std::any_of(m_placedBombs.begin(), m_placedBombs.end(), [&](const auto& entry) {
                     const auto& pb = entry.second;
                     return !frameBombs.contains(entry.first) &&
-                           Dist2D(object.gridX, object.gridY, pb.gridX, pb.gridY) <= m_lastPlan.effective.blastR;
-                })) {
+                           Dist2D(object.gridX, object.gridY, pb.gridX, pb.gridY) <= evidenceR;
+                });
+                const bool hitRecent = !hitPlaced && std::any_of(m_recentlyRemovedBombs.begin(), m_recentlyRemovedBombs.end(),
+                    [&](const RemovedBomb& rb) {
+                        return Dist2D(object.gridX, object.gridY, rb.bomb.gridX, rb.bomb.gridY) <= evidenceR;
+                    });
+                if (hitPlaced || hitRecent) {
                     m_finishedDetonators.insert(activeDetId);
                     break;
                 }
             }
         }
         for (const auto& [id, pb] : frameBombs) {
-            if (active && (detonators.size() == 1 || nearest(pb.gridX, pb.gridY) == active))
+            if (active && (detonators.size() == 1 || nearest(pb.gridX, pb.gridY) == active)) {
                 m_placedBombs[id] = pb;
+                // A freshly placed bomb cancels any stale removal record at the same spot.
+                std::erase_if(m_recentlyRemovedBombs, [&](const RemovedBomb& rb) {
+                    return rb.bomb.entityId == id || Dist2D(rb.bomb.gridX, rb.bomb.gridY, pb.gridX, pb.gridY) < 6.0f;
+                });
+            }
         }
 
-        // Prune undone bombs: if a previously seen bomb is within 180 grid units of the player
-        // (inside the awake bubble) and is no longer in frameBombs, it was undone or removed.
+        // Prune undone/detonated bombs only when well inside the near awake bubble.
+        // Record removed bombs briefly so delayed monster spawns still confirm detonation.
         if (snap.Player.IsValid) {
             for (auto it = m_placedBombs.begin(); it != m_placedBombs.end(); ) {
                 if (frameBombs.find(it->first) == frameBombs.end() &&
                     Dist2D(snap.Player.GridPositionX, snap.Player.GridPositionY,
-                           it->second.gridX, it->second.gridY) < 180.0f) {
+                           it->second.gridX, it->second.gridY) < kPruneBombDist) {
+                    if (!m_hasIndicator) {
+                        m_recentlyRemovedBombs.push_back({it->second, nowTp});
+                    }
                     it = m_placedBombs.erase(it);
                 } else {
                     ++it;
@@ -856,7 +905,10 @@ public:
         if (allDone && active) m_finishedDetonators.insert(activeDetId);
         const bool finished = allDone || m_finishedDetonators.contains(activeDetId);
         if (!active || finished) liveBombs.clear();
-        if (finished) m_placedBombs.clear();
+        if (finished) {
+            m_placedBombs.clear();
+            m_recentlyRemovedBombs.clear();
+        }
         const bool canPlan = active && !finished && snap.Player.IsValid;
         const bool bombsChanged = !std::equal(liveBombs.begin(), liveBombs.end(),
             m_lastPlan.placedBombs.begin(), m_lastPlan.placedBombs.end(), [](const auto& a, const auto& b) {
@@ -944,6 +996,11 @@ private:
     std::unordered_map<uint32_t, DiagEntity>  m_diagEntities;
     std::unordered_map<uint32_t, std::string> m_animatedCache;
     std::unordered_map<uint32_t, PlacedBomb>  m_placedBombs;
+    struct RemovedBomb {
+        PlacedBomb bomb;
+        std::chrono::steady_clock::time_point removedAt;
+    };
+    std::vector<RemovedBomb>                  m_recentlyRemovedBombs;
     bool                                      m_hasIndicator  = false;
     PlacedBomb                                m_indicator{};
     bool                                      m_indicatorFail = false;
@@ -1011,23 +1068,46 @@ private:
                 outMods.push_back(am);
 
                 if (!s.AutoApplyMapMods) continue;
-                const std::string id = ToAsciiLower(m.statId);
-                if (id.find("expedition") == std::string::npos &&
-                    id.find("explosive") == std::string::npos) {
-                    continue;
+                const std::string id  = ToAsciiLower(m.statId);
+                const std::string txt = ToAsciiLower(m.text);
+                const bool isExpMod =
+                    id.find("expedition") != std::string::npos ||
+                    id.find("explosive")  != std::string::npos ||
+                    txt.find("explosive") != std::string::npos ||
+                    txt.find("remnant")   != std::string::npos;
+                if (!isExpMod) continue;
+
+                // Detect Atlas passive / area mod granting rarity per Remnant detonated
+                if ((id.find("rarity") != std::string::npos || txt.find("rarity") != std::string::npos) &&
+                    (id.find("remnant") != std::string::npos || txt.find("remnant") != std::string::npos)) {
+                    ep.hasRemnantRarityMod = true;
                 }
-                if (id.find("radius") != std::string::npos) {
+
+                if (id.find("radius") != std::string::npos ||
+                    txt.find("explosive radius") != std::string::npos) {
                     ep.pctRadius += static_cast<float>(m.value);
+                } else if (id.find("area_of_effect") != std::string::npos ||
+                           id.find("aoe") != std::string::npos ||
+                           txt.find("explosive area") != std::string::npos ||
+                           txt.find("area of effect") != std::string::npos) {
+                    ep.pctArea += static_cast<float>(m.value);
                 } else if (id.find("placement") != std::string::npos ||
                            id.find("range") != std::string::npos ||
-                           id.find("distance") != std::string::npos) {
+                           id.find("distance") != std::string::npos ||
+                           id.find("fuse") != std::string::npos ||
+                           txt.find("placement range") != std::string::npos ||
+                           txt.find("explosive range") != std::string::npos) {
                     ep.pctStep += static_cast<float>(m.value);
-                } else if (id.find("explosive") != std::string::npos &&
+                } else if ((id.find("explosive") != std::string::npos || txt.find("explosive") != std::string::npos) &&
                            (id.find("count") != std::string::npos ||
                             id.find("number") != std::string::npos ||
                             id.find("extra") != std::string::npos ||
-                            id.find("+") != std::string::npos)) {
-                    if (id.find("+%") != std::string::npos || id.find("pct") != std::string::npos) {
+                            id.find("additional") != std::string::npos ||
+                            id.find("+") != std::string::npos ||
+                            txt.find("number of explosives") != std::string::npos ||
+                            txt.find("additional explosive") != std::string::npos)) {
+                    if (id.find("+%") != std::string::npos || id.find("pct") != std::string::npos ||
+                        txt.find('%') != std::string::npos) {
                         ep.pctCharges += static_cast<float>(m.value);
                     } else {
                         ep.bonusCharges += m.value;
@@ -1037,7 +1117,12 @@ private:
         }
 
         if (s.AutoApplyMapMods) {
-            ep.blastR *= (std::max)(0.25f, 1.0f + ep.pctRadius / 100.0f);
+            if (ep.pctRadius != 0.0f) {
+                ep.blastR *= (std::max)(0.25f, 1.0f + ep.pctRadius / 100.0f);
+            }
+            if (ep.pctArea != 0.0f) {
+                ep.blastR *= std::sqrt((std::max)(0.10f, 1.0f + ep.pctArea / 100.0f));
+            }
             ep.maxStep *= (std::max)(0.25f, 1.0f + ep.pctStep / 100.0f);
             const float scaled = static_cast<float>(ep.maxCharges) * (1.0f + ep.pctCharges / 100.0f);
             ep.maxCharges = std::clamp(static_cast<int>(std::round(scaled)) + ep.bonusCharges, 1, 30);
@@ -1073,6 +1158,7 @@ private:
         const bool isGrand = (areaLower.find("logbook") != std::string::npos) ||
                              (areaLower.find("grand") != std::string::npos);
         res.effective = ComputeEffectiveParams(ctx, isGrand, s, res.areaMods);
+        res.remnantRarityActive = s.RemnantRarityNode || res.effective.hasRemnantRarityMod;
 
         for (const auto& [id, de] : m_diagEntities) {
             res.diagEntities.push_back(de);
@@ -1185,6 +1271,9 @@ private:
             if (a.forced != b.forced) return a.forced;
             if (res.stacking) {
                 if (a.opulence != b.opulence) return a.opulence;
+                const int sa = a.propagationCount * 50 + (a.propagatingRare ? 25 : 0) + a.comboWeight;
+                const int sb = b.propagationCount * 50 + (b.propagatingRare ? 25 : 0) + b.comboWeight;
+                if (sa != sb) return sa > sb;
                 if (a.propagationCount != b.propagationCount) return a.propagationCount > b.propagationCount;
                 if (a.comboWeight != b.comboWeight) return a.comboWeight > b.comboWeight;
                 if (a.propagatingRare != b.propagatingRare) return a.propagatingRare;
@@ -1222,7 +1311,9 @@ private:
                 case TargetKind::OtherChest:        ++res.totalOtherChests; break;
                 default: break;
             }
-            if (!res.stacking) res.targets.push_back(std::move(copy));
+            if (!res.stacking || (res.remnantRarityActive && copy.kind == TargetKind::Relic)) {
+                res.targets.push_back(std::move(copy));
+            }
         }
 
         if (canPlan && (!res.targets.empty() || !res.runeshapes.empty())) {
@@ -1265,7 +1356,8 @@ private:
             wo.y = rs.gridY;
             wo.z = rs.terrainZ;
             wo.weight = res.stacking
-                ? 100.f + 40.f * rs.propagationCount + (rs.opulence ? 200.f : 0.f) + (rs.propagatingRare ? 20.f : 0.f)
+                ? 100.f + 40.f * rs.propagationCount + (rs.opulence ? 200.f : 0.f)
+                  + (rs.propagatingRare ? 20.f : 0.f) + static_cast<float>(rs.comboWeight) * 1.5f
                 : (std::max)(1.f, rs.bestDiv * s.RuneshapeDivWeight);
             wo.runeshapeIdx = i;
             valuableRsIndices.push_back(static_cast<int>(objs.size()));
@@ -1273,16 +1365,22 @@ private:
         }
         res.targetingRuneshape = !valuableRsIndices.empty();
 
-        if (!onlyStations) {
+        if (!onlyStations || res.remnantRarityActive) {
             for (int i = 0; i < static_cast<int>(res.targets.size()); ++i) {
                 const auto& t = res.targets[i];
-                if (t.weight <= 0.0f) continue;
+                if (onlyStations && t.kind != TargetKind::Relic) continue;
+                float effWeight = t.weight;
+                if (res.remnantRarityActive && t.kind == TargetKind::Relic) {
+                    effWeight = (std::max)(effWeight, 120.0f);
+                }
+                if (effWeight <= 0.0f) continue;
                 if (Dist2D(res.startX, res.startY, t.gridX, t.gridY) > maxTotalReach) continue;
-                if (s.ActivePreset == RoutePreset::RuneshapeCurrencyWaystone) {
+                if (!onlyStations && s.ActivePreset == RoutePreset::RuneshapeCurrencyWaystone) {
                     if (t.kind != TargetKind::KaruiChest &&
                         t.kind != TargetKind::RareCurrencyChest &&
                         t.kind != TargetKind::CurrencyChest &&
-                        t.kind != TargetKind::WaystoneChest) {
+                        t.kind != TargetKind::WaystoneChest &&
+                        !(res.remnantRarityActive && t.kind == TargetKind::Relic)) {
                         continue;
                     }
                 }
@@ -1290,7 +1388,7 @@ private:
                 wo.x = t.gridX;
                 wo.y = t.gridY;
                 wo.z = t.terrainZ;
-                wo.weight = t.weight;
+                wo.weight = effWeight;
                 wo.targetIdx = i;
                 objs.push_back(wo);
             }
@@ -1521,8 +1619,15 @@ private:
                                                          : rs.propagationCount;
                     const float distance = Dist2D(curX, curY, rs.gridX, rs.gridY);
                     const int cost = (std::max)(1, minStepsToCover(curX, curY, rs.gridX, rs.gridY));
+                    // Stations with a fresh propagation slot OR strong non-propagating runes
+                    // (no propagationMask, positive comboWeight) outrank duplicate-slot stations.
+                    const bool isDuplicateSlot = (rs.propagationMask != 0 && fresh == 0);
+                    const bool highPriority = !isDuplicateSlot && (fresh > 0 || rs.comboWeight > 0);
+                    const float valuePerStep = (static_cast<float>(fresh) * 50.f +
+                                                static_cast<float>(rs.comboWeight) +
+                                                (rs.propagatingRare ? 25.f : 0.f)) / static_cast<float>(cost);
                     return std::tuple{!covered[k], rs.forced, rs.opulence && (fresh || !rs.propagationMask),
-                                      fresh > 0, static_cast<float>(fresh) / cost, rs.comboWeight,
+                                      highPriority, valuePerStep, rs.comboWeight,
                                       rs.propagatingRare, -cost, -rs.holeCount, -distance};
                 };
                 auto first = valuableRsIndices.begin() + next;
@@ -1571,10 +1676,18 @@ private:
                         nxt.y = c.y;
                         nxt.z = c.z;
                         float gain = 0.0f;
+                        const float relicEarlyMult = res.remnantRarityActive
+                            ? (1.0f + 0.50f * static_cast<float>(leftAfterThis) / static_cast<float>((std::max)(1, maxCharges)))
+                            : 1.0f;
                         for (size_t k = 0; k < nObj; ++k) {
                             if (!nxt.covered[k] && Dist2D(c.x, c.y, objs[k].x, objs[k].y) <= blastR) {
                                 nxt.covered[k] = true;
-                                gain += objs[k].weight;
+                                float w = objs[k].weight;
+                                if (res.remnantRarityActive && objs[k].targetIdx >= 0 &&
+                                    res.targets[objs[k].targetIdx].kind == TargetKind::Relic) {
+                                    w *= relicEarlyMult;
+                                }
+                                gain += w;
                             }
                         }
                         if (gain <= 0.0f && !nxt.covered[rsObjIdx]) continue;
@@ -1595,10 +1708,18 @@ private:
                             nxt.y = ny;
                             nxt.z = nz;
                             float gain = 0.0f;
+                            const float relicEarlyMult = res.remnantRarityActive
+                                ? (1.0f + 0.50f * static_cast<float>(leftAfterThis) / static_cast<float>((std::max)(1, maxCharges)))
+                                : 1.0f;
                             for (size_t k = 0; k < nObj; ++k) {
                                 if (!nxt.covered[k] && Dist2D(nx, ny, objs[k].x, objs[k].y) <= blastR) {
                                     nxt.covered[k] = true;
-                                    gain += objs[k].weight;
+                                    float w = objs[k].weight;
+                                    if (res.remnantRarityActive && objs[k].targetIdx >= 0 &&
+                                        res.targets[objs[k].targetIdx].kind == TargetKind::Relic) {
+                                        w *= relicEarlyMult;
+                                    }
+                                    gain += w;
                                 }
                             }
                             if (leadWithOpulence && !nxt.covered[rsObjIdx]) gain = -gain;
@@ -1644,7 +1765,7 @@ private:
 
         // Phase 2: Beam Search for remaining charges (maximize total weight)
         const int remCharges = remainingCharges - static_cast<int>(rawSteps.size());
-        if (remCharges > 0 && !onlyStations) {
+        if (remCharges > 0 && (!onlyStations || res.remnantRarityActive)) {
             constexpr size_t kBeamWidth = 48;
             std::vector<BeamState> beam(1);
             beam[0].x = curX;
@@ -1653,6 +1774,10 @@ private:
             beam[0].covered = covered;
 
             for (int step = 0; step < remCharges; ++step) {
+                const int leftAfterThis = remCharges - step - 1;
+                const float relicEarlyMult = res.remnantRarityActive
+                    ? (1.0f + 0.50f * static_cast<float>(leftAfterThis) / static_cast<float>((std::max)(1, maxCharges)))
+                    : 1.0f;
                 std::vector<BeamState> nextBeam;
                 nextBeam.reserve(beam.size() * 14);
 
@@ -1667,7 +1792,12 @@ private:
                         float gain = 0.0f;
                         for (size_t k = 0; k < nObj; ++k) {
                             if (!st.covered[k] && Dist2D(c.x, c.y, objs[k].x, objs[k].y) <= blastR) {
-                                gain += objs[k].weight;
+                                float w = objs[k].weight;
+                                if (res.remnantRarityActive && objs[k].targetIdx >= 0 &&
+                                    res.targets[objs[k].targetIdx].kind == TargetKind::Relic) {
+                                    w *= relicEarlyMult;
+                                }
+                                gain += w;
                             }
                         }
                         if (gain <= 0.0f) continue;

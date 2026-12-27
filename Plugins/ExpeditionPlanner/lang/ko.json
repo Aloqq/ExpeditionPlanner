@@ -53,6 +53,8 @@
   "set_ninja_loading": "Loading prices from poe.ninja...",
   "set_ninja_ok": "League: {league} | Items: {count} | 1 div = {chaos} c",
   "set_ninja_title": "poe.ninja Price Check",
+  "set_remnant_rarity": "아틀라스: 잔재당 희귀도 +50%",
+  "set_remnant_rarity_tip": "모든 프리셋(룬 중첩 포함)에 잔재를 포함하고 초반 폭파를 우선합니다.",
   "set_show_win": "Show planner window",
   "set_tier_a": "A-Tier (>= div)",
   "set_tier_b": "B-Tier (>= div)",

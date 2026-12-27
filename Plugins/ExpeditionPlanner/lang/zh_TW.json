@@ -53,6 +53,8 @@
   "set_ninja_loading": "Loading prices from poe.ninja...",
   "set_ninja_ok": "League: {league} | Items: {count} | 1 div = {chaos} c",
   "set_ninja_title": "poe.ninja Price Check",
+  "set_remnant_rarity": "輿圖: 每個遺跡 +50% 稀有度",
+  "set_remnant_rarity_tip": "在所有預設（含符文堆疊）中包含遺跡，並優先於連鎖前期引爆。",
   "set_show_win": "Show planner window",
   "set_tier_a": "A-Tier (>= div)",
   "set_tier_b": "B-Tier (>= div)",

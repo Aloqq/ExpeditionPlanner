@@ -53,6 +53,8 @@
   "set_ninja_loading": "Loading prices from poe.ninja...",
   "set_ninja_ok": "League: {league} | Items: {count} | 1 div = {chaos} c",
   "set_ninja_title": "poe.ninja Price Check",
+  "set_remnant_rarity": "Atlas: +50% Rareza por Vestigio",
+  "set_remnant_rarity_tip": "Incluye Vestigios en todos los perfiles (incluso Acumular runas) y prioriza detonarlos al inicio.",
   "set_show_win": "Show planner window",
   "set_tier_a": "A-Tier (>= div)",
   "set_tier_b": "B-Tier (>= div)",

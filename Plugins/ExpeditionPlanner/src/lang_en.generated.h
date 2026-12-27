@@ -73,6 +73,8 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "set_ninja_loading", "Loading prices from poe.ninja..." },
     { "set_ninja_ok", "League: {league} | Items: {count} | 1 div = {chaos} c" },
     { "set_ninja_title", "poe.ninja Price Check" },
+    { "set_remnant_rarity", "Atlas: +50% Rarity per Remnant" },
+    { "set_remnant_rarity_tip", "Includes Remnants in all presets (including Rune stacking) and prioritizes detonating them early in the chain." },
     { "set_rs_panel_hl", "Highlight best recipe & prices in Runeshape window" },
     { "set_rs_panel_hl_tip", "Shows poe.ninja prices and highlights the best choice directly on the in-game Runeshape Combinations panel." },
     { "set_show_win", "Show planner window" },

@@ -53,6 +53,8 @@
   "set_ninja_loading": "Загрузка цен с poe.ninja...",
   "set_ninja_ok": "Лига: {league} | Предметов: {count} | 1 div = {chaos} c",
   "set_ninja_title": "poe.ninja Прайс-чек",
+  "set_remnant_rarity": "Атлас: +50% редкости за Remnant",
+  "set_remnant_rarity_tip": "Включает Remnant'ы во всех пресетах (включая Накопление рун) и приоритизирует их подрыв в начале цепочки.",
   "set_show_win": "Показывать окно плагина",
   "set_tier_a": "A-Tier (>= div)",
   "set_tier_b": "B-Tier (>= div)",

@@ -263,12 +263,22 @@ struct Panel {
     }
 
     std::string Stats() const {
-        return I18n::TrF("win_stats", {
+        auto withPct = [](float val, float pctA, float pctB = 0.0f) {
+            std::string s = Number(val);
+            const int p = static_cast<int>(std::lround(pctA + pctB));
+            if (p != 0) s += " (" + std::string(p > 0 ? "+" : "") + std::to_string(p) + "%)";
+            return s;
+        };
+        std::string res = I18n::TrF("win_stats", {
             {"mode", plan.effective.isGrand ? I18n::Tr("win_profile_grand") : I18n::Tr("win_profile_normal")},
             {"used", std::to_string(plan.route.size())}, {"max", std::to_string(plan.effective.maxCharges)},
-            {"placed", std::to_string(plan.placedBombs.size())}, {"step", Number(plan.effective.maxStep)},
-            {"rad", Number(plan.effective.blastR)}, {"det", plan.hasDetonator ? I18n::Tr("win_det_yes") : I18n::Tr("win_det_no")}
+            {"placed", std::to_string(plan.placedBombs.size())},
+            {"step", withPct(plan.effective.maxStep, plan.effective.pctStep)},
+            {"rad", withPct(plan.effective.blastR, plan.effective.pctRadius, plan.effective.pctArea)},
+            {"det", plan.hasDetonator ? I18n::Tr("win_det_yes") : I18n::Tr("win_det_no")}
         });
+        if (plan.remnantRarityActive) res += " | +50% Rarity/Remnant";
+        return res;
     }
 
     bool WorthFarming(const Valuation& v) const {
@@ -382,6 +392,10 @@ struct Panel {
         ImGui::BeginDisabled(!settings.DrawRouteInWorld);
         ImGui::Checkbox(I18n::TrId("win_step_mode"), &settings.StepByStepGround);
         ImGui::EndDisabled();
+        if (ImGui::Checkbox(I18n::TrId("set_remnant_rarity"), &settings.RemnantRarityNode)) {
+            analyzer.InvalidateRoute();
+        }
+        Tip(I18n::Tr("set_remnant_rarity_tip"));
         ImGui::Separator();
         ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(gold), "%s", Mode().c_str());
         ImGui::TextWrapped("%s", Stats().c_str());
