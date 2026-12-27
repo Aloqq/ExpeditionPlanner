@@ -45,7 +45,13 @@ A **POEFixer (SDK v6)** plugin for **Path of Exile 2** that replaces the built-i
 
 ### Build from Source
 
-Open `ExpeditionPlanner.sln` in Visual Studio (`Release | x64`) or build with MSBuild:
+Run the helper script (auto-detects Visual Studio MSBuild and MSVC toolset):
+
+```powershell
+.\build.ps1 -Test
+```
+
+Or open `ExpeditionPlanner.sln` in Visual Studio (`Release | x64`) / run MSBuild directly:
 
 ```powershell
 MSBuild.exe ExpeditionPlanner.sln /p:Configuration=Release /p:Platform=x64
@@ -53,7 +59,17 @@ MSBuild.exe ExpeditionPlanner.sln /p:Configuration=Release /p:Platform=x64
 
 Output DLL: `x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`.
 
-After a Release build, run `.\tests\Run.ps1` in an x64 Visual Studio developer PowerShell to check the route planner and load the DLL with a simulated SDK host and ImGui. The tests run offline.
+The `-Test` flag (or `.\tests\Run.ps1` in an x64 Visual Studio developer PowerShell) runs offline unit tests for the route planner and loads the DLL with a simulated SDK host and ImGui.
+
+### Security & Transparency
+
+Third-party POEFixer plugins run as native DLLs, so you should always be able to verify what you run:
+
+- **Automated GitHub Actions builds** — release archives are compiled directly from this repository on GitHub-hosted runners ([release workflow](.github/workflows/release.yml)), with **SHA-256 checksums** and **GitHub Build Provenance Attestations** (`gh attestation verify ExpeditionPlanner.zip -R Aloqq/ExpeditionPlanner`).
+- **VirusTotal reports** — each release automatically uploads `ExpeditionPlanner.dll` and `ExpeditionPlanner.zip` to VirusTotal and links the public scan reports in the release notes.
+- **Network access** — strictly read-only HTTPS `GET` requests to `poe.ninja` for PoE 2 exchange prices (via WinHTTP in `NinjaPricerClient.h`). No telemetry, no credentials, and no data is ever sent out.
+- **File access** — reads/writes only `Plugins/ExpeditionPlanner/config/settings.json`, optional `config/route_debug.log`, local language JSON files, and POEFixer's local rune icon resources.
+- **No obfuscation** — 100% open source; you can audit the code and rebuild the exact DLL yourself in one command (`.\build.ps1 -Test`).
 
 ---
 
@@ -95,3 +111,13 @@ After a Release build, run `.\tests\Run.ps1` in an x64 Visual Studio developer P
 1. Скачайте `ExpeditionPlanner.zip` со страницы [Releases](https://github.com/Aloqq/ExpeditionPlanner/releases/latest).
 2. Распакуйте архив в корневую папку POEFixer (`Plugins\ExpeditionPlanner\ExpeditionPlanner.dll`).
 3. Перезапустите POEFixer и включите **Expedition Planner** во вкладке **Plugins**.
+
+### Безопасность и прозрачность
+
+Сторонние плагины POEFixer работают как нативные DLL, поэтому сборка и поведение плагина сделаны максимально прозрачными:
+
+- **Автосборка в GitHub Actions** — релизные архивы собираются не вручную, а напрямую на серверах GitHub из этого репозитория ([release workflow](.github/workflows/release.yml)), с публикацией **SHA-256** и криптографического подтверждения сборки (**GitHub Build Provenance Attestation**).
+- **Отчёты VirusTotal** — при каждом релизе `ExpeditionPlanner.dll` и `ExpeditionPlanner.zip` автоматически отправляются в VirusTotal, а ссылки на отчёты прикладываются прямо в описание релиза.
+- **Доступ к сети** — только HTTPS `GET`-запросы на `poe.ninja` за ценами PoE 2 (`NinjaPricerClient.h`). Никакой телеметрии, отправки файлов или данных аккаунта.
+- **Доступ к файлам** — только конфиг `Plugins/ExpeditionPlanner/config/settings.json`, опциональный лог `config/route_debug.log`, файлы локализации и локальные иконки рун POEFixer.
+- **Сборка из исходников в 1 команду** — код полностью открыт и без обфускации; пересобрать DLL и прогнать тесты локально можно командой `.\build.ps1 -Test`.

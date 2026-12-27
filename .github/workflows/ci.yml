@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify i18n keys
+        shell: pwsh
+        run: |
+          python tools/plugin_i18n/gen.py Plugins/ExpeditionPlanner --check --gate
+
+      - name: Build Release x64 and run offline tests
+        shell: pwsh
+        run: |
+          .\build.ps1 -Configuration Release -Test

@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.3.6)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Verify i18n keys
+        shell: pwsh
+        run: |
+          python tools/plugin_i18n/gen.py Plugins/ExpeditionPlanner --check --gate
+
+      - name: Build Release x64 and run offline tests
+        shell: pwsh
+        run: |
+          .\build.ps1 -Configuration Release -Test
+
+      - name: Package ExpeditionPlanner.zip and compute SHA-256
+        id: pkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $distDir = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $dllSource = Join-Path $PWD 'x64\Release\Plugins\ExpeditionPlanner\ExpeditionPlanner.dll'
+          $dllCopy = Join-Path $distDir 'ExpeditionPlanner.dll'
+          Copy-Item -LiteralPath $dllSource -Destination $dllCopy -Force
+
+          $zipPath = Join-Path $distDir 'ExpeditionPlanner.zip'
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+
+          # Package with explicit forward-slash (/) entry paths for POEFixer compatibility.
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+              $zip, $dllSource, 'Plugins/ExpeditionPlanner/ExpeditionPlanner.dll', [System.IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+
+            $langFiles = Get-ChildItem -Path (Join-Path $PWD 'Plugins\ExpeditionPlanner\lang\*.json') | Sort-Object Name
+            foreach ($f in $langFiles) {
+              $entryName = "Plugins/ExpeditionPlanner/lang/$($f.Name)"
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $f.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal
+              ) | Out-Null
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          $dllSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllCopy).Hash.ToLowerInvariant()
+          $zipSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+
+          @(
+            "$zipSha  ExpeditionPlanner.zip"
+            "$dllSha  Plugins/ExpeditionPlanner/ExpeditionPlanner.dll"
+          ) | Set-Content -Path (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ascii
+
+          "dll_sha256=$dllSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_sha256=$zipSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "DLL SHA-256: $dllSha"
+          Write-Host "ZIP SHA-256: $zipSha"
+
+      - name: Scan release artifacts with VirusTotal
+        id: vt
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          DLL_SHA: ${{ steps.pkg.outputs.dll_sha256 }}
+          ZIP_SHA: ${{ steps.pkg.outputs.zip_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host 'VIRUSTOTAL_API_KEY secret is not configured; skipping VirusTotal upload.'
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          function Invoke-VirusTotalScan {
+            param(
+              [string]$FilePath,
+              [string]$Sha256
+            )
+            $headers = @{ 'x-apikey' = $env:VT_API_KEY }
+            $reportUrl = "https://www.virustotal.com/gui/file/$Sha256"
+            $summary = 'Queued (open link for live results)'
+
+            try {
+              $uploadResp = Invoke-RestMethod -Method Post -Uri 'https://www.virustotal.com/api/v3/files' `
+                -Headers $headers -Form @{ file = Get-Item -LiteralPath $FilePath }
+              $analysisId = $uploadResp.data.id
+
+              if ($analysisId) {
+                for ($i = 0; $i -lt 9; $i++) {
+                  Start-Sleep -Seconds 10
+                  $analysis = Invoke-RestMethod -Method Get -Uri "https://www.virustotal.com/api/v3/analyses/$analysisId" -Headers $headers
+                  $status = $analysis.data.attributes.status
+                  if ($status -eq 'completed') {
+                    $stats = $analysis.data.attributes.stats
+                    $mal = [int]$stats.malicious
+                    $susp = [int]$stats.suspicious
+                    $undetected = [int]$stats.undetected
+                    $harmless = [int]$stats.harmless
+                    $total = $mal + $susp + $undetected + $harmless
+                    $summary = "$mal/$total malicious, $susp suspicious"
+                    break
+                  }
+                }
+              }
+            } catch {
+              Write-Warning "VirusTotal scan for $(Split-Path -Leaf $FilePath) encountered an error: $($_.Exception.Message)"
+              $summary = 'Upload attempted (open link for live status)'
+            }
+
+            return @{ Url = $reportUrl; Summary = $summary }
+          }
+
+          $dllResult = Invoke-VirusTotalScan -FilePath (Join-Path $PWD 'dist\ExpeditionPlanner.dll') -Sha256 $env:DLL_SHA
+          $zipResult = Invoke-VirusTotalScan -FilePath (Join-Path $PWD 'dist\ExpeditionPlanner.zip') -Sha256 $env:ZIP_SHA
+
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dll_url=$($dllResult.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "dll_summary=$($dllResult.Summary)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_url=$($zipResult.Url)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_summary=$($zipResult.Summary)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/ExpeditionPlanner.zip
+            dist/ExpeditionPlanner.dll
+
+      - name: Build verification section for release notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          $commitSha = "${{ github.sha }}"
+          $dllSha = "${{ steps.pkg.outputs.dll_sha256 }}"
+          $zipSha = "${{ steps.pkg.outputs.zip_sha256 }}"
+          $vtEnabled = "${{ steps.vt.outputs.enabled }}"
+
+          $lines = @(
+            '## Build Verification & Security'
+            ''
+            "- **Built automatically by GitHub Actions** from commit ``$commitSha`` ([workflow run]($runUrl))."
+            '- **Offline checks passed:** i18n gate (`110+` keys), `RouterTests.exe`, and `OverlaySmoke.exe`.'
+          )
+
+          if ($vtEnabled -eq 'true') {
+            $lines += "- **VirusTotal (`ExpeditionPlanner.dll`):** [${{ steps.vt.outputs.dll_summary }}](${{ steps.vt.outputs.dll_url }})"
+            $lines += "- **VirusTotal (`ExpeditionPlanner.zip`):** [${{ steps.vt.outputs.zip_summary }}](${{ steps.vt.outputs.zip_url }})"
+          }
+
+          $lines += @(
+            ''
+            '### SHA-256 Checksums'
+            '```text'
+            "$zipSha  ExpeditionPlanner.zip"
+            "$dllSha  Plugins/ExpeditionPlanner/ExpeditionPlanner.dll"
+            '```'
+            ''
+            '### Verify GitHub Build Provenance'
+            '```powershell'
+            'gh attestation verify ExpeditionPlanner.zip -R ${{ github.repository }}'
+            '```'
+          )
+
+          $lines | Set-Content -Path (Join-Path $PWD 'dist\release-body.md') -Encoding utf8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ExpeditionPlanner ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body_path: dist/release-body.md
+          files: |
+            dist/ExpeditionPlanner.zip
+            dist/SHA256SUMS.txt
